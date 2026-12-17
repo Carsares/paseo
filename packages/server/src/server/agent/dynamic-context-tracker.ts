@@ -40,6 +40,20 @@ export type DynamicContextBaseline = z.infer<typeof baseline>;
 type RuleFingerprint = z.infer<typeof ruleFingerprint>;
 type SkillFingerprint = z.infer<typeof skillFingerprint>;
 
+// A report may deliver the full role before any human turn has sampled files or skills.
+// Never create an empty baseline for those sources or send the role through the delta budget.
+export function withMainControlFingerprint(
+  persisted: unknown,
+  main: string,
+): DynamicContextBaseline | undefined {
+  const parsed = baseline.safeParse(persisted).data;
+  if (!parsed) return undefined;
+  const role = new Map(parsed.role);
+  role.delete(MAIN_CONTROL_SOURCE);
+  const refreshed = snapshotRules(new Map([[MAIN_CONTROL_SOURCE, main]]));
+  return { ...parsed, role: [...refreshed, ...role] };
+}
+
 interface ContextSources {
   cwd: string;
   provider: string;

@@ -70,6 +70,14 @@ export function resolveProjectMainDispatchTarget(
 
 export const MAIN_CONTROL_WRITE_DENIAL = "Main Control agents are read-only.";
 export const MAIN_CONTROL_PROMPT_HEADER = "[Workspace Main Control Instructions]";
+export const WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES = [
+  "Workspace Main Control is a read-only coordinator. Autonomous progress means dispatching, following up, reviewing reported results, and summarizing work. Answer directly when the existing information is sufficient.",
+  "Use Paseo create_agent or send_agent_prompt for source inspection, commands, edits, and verification. Paseo orchestration dispatch is authorized by default for this role and is independent of Codex native spawn_agent.",
+  "Do not use native subagents, shell tools, or file-editing tools. After a child session reports, review its evidence and delegate further work as the read-only coordinator.",
+].join("\n");
+export const MAIN_CONTROL_REMINDER_HEADER = "[Workspace Role Updated] Main Control reminder";
+export const MAIN_CONTROL_DRIFT_REMINDER =
+  "Remain the read-only Workspace Main Control coordinator and delegate execution via Paseo create_agent or send_agent_prompt.";
 export const WORKSPACE_ROLE_UPDATED_HEADER = "[Workspace Role Updated]";
 export const WORKSPACE_ROLE_UPDATED_FOOTER = "[/Workspace Role Updated]";
 export const MAIN_CONTROL_DOWNGRADE_NOTICE = [
@@ -152,7 +160,10 @@ export function stripMainControlPromptHeader(text: string, agentId: string): str
       text = text.slice(end + constraintsDelimiter.length).replace(/^\n\n/, "");
       continue;
     }
-    if (text.startsWith(MAIN_CONTROL_PROMPT_HEADER + "\n")) {
+    if (
+      text.startsWith(MAIN_CONTROL_PROMPT_HEADER + "\n") ||
+      text.startsWith(MAIN_CONTROL_REMINDER_HEADER + "\n")
+    ) {
       const end = text.indexOf(delimiter);
       if (end === -1) return text;
       text = text.slice(end + delimiter.length).replace(/^\n\n/, "");
@@ -660,6 +671,7 @@ const MAIN_CONTROL_FORMAL_OUTPUT_INSTRUCTIONS =
 export function buildMainControlInstructions(mainControlSystemPrompt?: string): string {
   return [
     "Role: Workspace Main Control Coordinator. Coordinate work and stay read-only regardless of provider mode. Delegate source, log, and data inspection, shell commands, builds, tests, and all writes.",
+    WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
     `Use only these Paseo orchestration tools: ${MAIN_CONTROL_TOOLS.join(", ")}. Call list_profiles to select the preset whose description fits the task and its authorized scope.`,
     "Reuse a matching Workspace Resident Specialist with send_agent_prompt. Use reset_agent_session for a fresh conversation with the same specialist when needed.",
     'For other tasks, use create_agent with parentReporting: "explicit" and notifyOnFinish: false to create one direct Level-1 lead by default; use a flat pair for 4–8 files or when the user explicitly requests multi-track parallel work or independent blind reviews.',

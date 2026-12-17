@@ -74,6 +74,10 @@ import {
 } from "@getpaseo/protocol/agent-labels";
 import {
   MAIN_CONTROL_DOWNGRADE_NOTICE,
+  MAIN_CONTROL_DRIFT_REMINDER,
+  MAIN_CONTROL_PROMPT_HEADER,
+  WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
+  stripMainControlPromptHeader,
   REMOTE_HIERARCHY_DEPTH_LABEL,
   TASK_ID_LABEL,
   TOPIC_ROOT_MESSAGE_ID_LABEL,
@@ -2503,7 +2507,9 @@ test("a failed switch preserves the original session and pending sidecar", async
     const rows = manager.fetchTimeline(id, { limit: 0 });
     const prefix = await storage.timelinePrefixes.load(id);
     const record = await storage.get(id);
-    expect(client.createdConfigs.at(-1)?.daemonAppendSystemPrompt).toBeUndefined();
+    expect(client.createdConfigs.at(-1)?.daemonAppendSystemPrompt).toBe(
+      WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
+    );
     expect(record?.mainControlSystemPrompt).toBe("First policy");
     vi.spyOn(client, "createSession").mockRejectedValueOnce(new Error("Model unavailable"));
     const switchAgain = () =>
@@ -9353,7 +9359,7 @@ test("Main Control dynamically reads live host instructions across reload and di
   });
 
   const live = await createMain("first");
-  expect(lastCreatedPrompt()).toBeUndefined();
+  expect(lastCreatedPrompt()).toBe(WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES);
   await manager.runAgent(live.id, "First live turn");
   expect(promptsFor(live.id)[0]).toEqual(
     expect.stringContaining("\nFirst policy\n[/Workspace Main Control Instructions:"),
@@ -9384,15 +9390,19 @@ test("Main Control dynamically reads live host instructions across reload and di
   expect(promptsFor(live.id)[3]).toBe("After hot reload");
 
   await manager.reloadAgentSession(live.id);
-  expect(lastResumePrompt()).toBeUndefined();
+  expect(lastResumePrompt()).toBe(WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES);
   const collected = await runtimeCleanup(manager)({ now: new Date(Date.now() + 61 * 60_000) });
   expect(collected.collected.map(({ agentId }) => agentId)).toEqual([live.id]);
   expect(manager.getAgent(live.id)).toBeNull();
   await ensureAgentLoaded(live.id, { agentManager: manager, agentStorage: storage, logger });
-  expect(lastResumePrompt()).toBeUndefined();
+  expect(lastResumePrompt()).toBe(WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES);
+  await manager.runAgent(live.id, childReport);
+  expect(promptsFor(live.id).at(-1)).toContain("\nSecond policy\n[/Workspace");
+  await manager.runAgent(live.id, childFinished);
+  expect(promptsFor(live.id).at(-1)).toContain(MAIN_CONTROL_DRIFT_REMINDER);
 
   const second = await createMain("second");
-  expect(lastCreatedPrompt()).toBeUndefined();
+  expect(lastCreatedPrompt()).toBe(WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES);
   const child = await manager.createAgent(config, undefined, {
     workspaceId: "second",
     labels: { [PARENT_AGENT_ID_LABEL]: second.id },
@@ -9414,7 +9424,7 @@ test("Main Control dynamically reads live host instructions across reload and di
 
   manager.setMainControlAppendSystemPrompt("");
   const blank = await createMain("blank");
-  expect(lastCreatedPrompt()).toBeUndefined();
+  expect(lastCreatedPrompt()).toBe(WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES);
   await closeAll(manager);
 
   // Reopening from disk preserves optional StoredAgentRecord.mainControlSystemPrompt compatibility
@@ -9426,7 +9436,7 @@ test("Main Control dynamically reads live host instructions across reload and di
   if (!liveRecord?.persistence) throw new Error("Main Control persistence handle was not saved");
   expect(liveRecord.mainControlSystemPrompt).toBe("First policy");
   await reopened.resumeAgentFromPersistence(liveRecord.persistence, config, live.id);
-  expect(lastResumePrompt()).toBeUndefined();
+  expect(lastResumePrompt()).toBe(WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES);
   await reopened.runAgent(live.id, "Resumed after daemon restart");
   expect(promptsFor(live.id).at(-1)).toEqual(
     expect.stringContaining(
@@ -9457,7 +9467,7 @@ test("Main Control dynamically reads live host instructions across reload and di
     agentStorage: reloadedStorage,
     logger,
   });
-  expect(lastResumePrompt()).toBeUndefined();
+  expect(lastResumePrompt()).toBe(WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES);
   expect((await reloadedStorage.get(blank.id))?.mainControlSystemPrompt).toBe("");
   for (const agent of [child, grandchild, independent]) {
     expect((await reloadedStorage.get(agent.id))?.mainControlSystemPrompt).toBeUndefined();
@@ -9511,6 +9521,11 @@ test("bidirectional Main Control toggle injects live instructions on enable and 
   await manager.runAgent(agent.id, "After re-promotion");
   expect(received[4]).toEqual(expect.stringContaining("\nAfter promotion\n[/Workspace"));
   expect(received[4]).not.toContain("[Workspace Role Updated]");
+  await manager.setAgentMainControl(agent.id, false);
+  await manager.runAgent(agent.id, childReport);
+  expect(received[5]).toBe(`${MAIN_CONTROL_DOWNGRADE_NOTICE}\n\n${childReport}`);
+  await manager.runAgent(agent.id, "Ordinary work");
+  expect(received[6]).toBe("Ordinary work");
 });
 
 test("pendingMainControlDowngrade persists across daemon restart and clears on disk after one turn", async () => {
@@ -9629,10 +9644,14 @@ test("Claude, Codex, and Antigravity Main Control all use deferred turn envelope
   }
 
   for (const { name, client } of providers) {
-    expect(client.createdConfigs[0]?.daemonAppendSystemPrompt).toBeUndefined();
+    expect(client.createdConfigs[0]?.daemonAppendSystemPrompt).toBe(
+      WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
+    );
     expect(received.get(name)).toEqual([
       expect.stringMatching(/^\[Workspace Main Control Instructions\]\n/),
-      "Second turn",
+      name === "antigravity"
+        ? expect.stringContaining(WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES)
+        : "Second turn",
       expect.stringContaining("\nHot-reloaded policy\n[/Workspace Main Control Instructions:"),
     ]);
     expect(received.get(name)?.[0]).toContain("\nLive host policy\n[/Workspace");
@@ -9870,6 +9889,198 @@ function dynamicContextTest() {
     });
   return { root, cwd, home, config, open, create, latest };
 }
+
+const childReport = formatAgentMessage({
+  id: "child-report",
+  source: {
+    kind: "agent-message",
+    agentId: "lead",
+    reportStatus: "completed",
+    reportKind: "finding",
+  },
+  text: "Checks passed",
+});
+const childFinished = formatAgentMessage({
+  id: "child-finished",
+  source: { kind: "agent-notification", agentId: "lead", event: "finished" },
+  text: "Lead finished",
+});
+
+test("Workspace Main Control sends one full report header after a provider switch and reset", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "main-provider-switch-"));
+  const storage = new AgentStorage(join(cwd, "agents"), logger);
+  const inputs: string[] = [];
+  const manager = new AgentManager({
+    clients: {
+      claude: createTestAgentClient("claude"),
+      codex: createTestAgentClient("codex", {
+        onStartTurn: (prompt) => inputs.push(String(prompt)),
+      }),
+    },
+    registry: storage,
+    mainControlAppendSystemPrompt: "Current host instructions",
+    logger,
+  });
+  const { id } = await manager.createAgent({ provider: "claude", cwd }, undefined, {
+    workspaceId: "switch-main",
+    labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+  });
+  onTestFinished(async () => {
+    await manager.closeAgent(id);
+    await manager.flush();
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  await manager.runAgent(id, "Coordinate");
+  await manager.switchAgentProvider(id, { provider: "codex" });
+  await manager.runAgent(id, childReport);
+  await manager.runAgent(id, childFinished);
+  await manager.runAgent(id, "Follow up");
+  expect(inputs.filter((text) => text.includes(MAIN_CONTROL_PROMPT_HEADER))).toHaveLength(1);
+  expect(inputs[0]).toContain("Current host instructions");
+  expect(inputs[0]).toContain(childReport);
+  expect(inputs[1]).toContain(MAIN_CONTROL_DRIFT_REMINDER);
+  expect(stripMainControlPromptHeader(inputs[1]!, id)).toBe(childFinished);
+  expect(inputs[2]).toBe("Follow up");
+  await manager.resetAgentSession(id);
+  await manager.runAgent(id, childReport);
+  expect(inputs[3]).toContain(MAIN_CONTROL_PROMPT_HEADER);
+  expect(inputs[3]).toContain(WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES);
+});
+
+test("Workspace Main Control 1215 reasserts rules after live compaction and defers unrelated changes until human input", async () => {
+  const { cwd, config, home, open, latest } = dynamicContextTest();
+  const { manager, storage } = open();
+  const repo = join(cwd, "AGENTS.md");
+  writeFileSync(repo, "Original repo rules");
+  const policy = "Current policy " + "x".repeat(18000);
+  manager.setMainControlAppendSystemPrompt(policy);
+  const { id, session } = await manager.createAgent(config, undefined, {
+    env: { HOME: home, CODEX_HOME: join(home, ".codex") },
+    workspaceId: "compact-main",
+    labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+  });
+  const live = session as TestAgentSession;
+  const completed = { type: "compaction", status: "completed", trigger: "auto" } as const;
+  const emit = (turnId: string, item: AgentTimelineItem) =>
+    live.pushEvent({ type: "timeline", provider: "codex", turnId, item });
+  await manager.runAgent(id, "Start");
+  const before = (await storage.get(id))?.persistence?.metadata?.dynamicContext;
+  vi.spyOn(live, "streamHistory").mockImplementation(async function* () {
+    yield { type: "timeline", provider: "codex", item: completed };
+  });
+  await manager.hydrateTimelineFromProvider(id, { force: true });
+  emit("loading", { ...completed, status: "loading" });
+  live.pushEvent({
+    type: "provider_subagent",
+    provider: "codex",
+    event: { type: "timeline", id: "child", item: completed },
+  });
+  await manager.flush();
+  await manager.runAgent(id, childFinished);
+  expect(latest(id)).toContain(MAIN_CONTROL_DRIFT_REMINDER);
+  expect(latest(id)).not.toContain(MAIN_CONTROL_PROMPT_HEADER);
+  writeFileSync(repo, "Changed repo rules");
+  emit("automatic", completed);
+  emit("automatic", completed);
+  await manager.flush();
+  await manager.runAgent(id, childReport);
+  expect(latest(id)).toContain(policy);
+  expect(latest(id)).toContain(WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES);
+  expect(latest(id)).not.toContain("Changed repo rules");
+  expect(stripMainControlPromptHeader(latest(id), id)).toBe(childReport);
+  expect((await storage.get(id))?.persistence?.metadata?.dynamicContext).toMatchObject({
+    ...(before as object),
+    role: expect.any(Array),
+  });
+  emit("automatic", completed);
+  await manager.flush();
+  await manager.runAgent(id, childFinished);
+  expect(latest(id)).toContain(MAIN_CONTROL_DRIFT_REMINDER);
+  await manager.runAgent(id, "Next human turn");
+  expect(latest(id)).toContain("Changed repo rules");
+  expect(latest(id)).not.toContain(MAIN_CONTROL_PROMPT_HEADER);
+  await manager.runAgent(id, "/compact");
+  expect(latest(id)).toBe("/compact");
+  emit("manual", { ...completed, trigger: "manual" });
+  await manager.flush();
+  await manager.runAgent(id, "After manual compact");
+  expect(latest(id)).toContain(policy);
+  expect(latest(id)).not.toContain("Changed repo rules");
+  await manager.runAgent(id, "Repeat");
+  expect(latest(id)).toBe("Repeat");
+});
+
+test("Workspace Main Control retries a rejected report and retains compaction received during acceptance", async () => {
+  const { config, open, latest } = dynamicContextTest();
+  const { manager } = open();
+  const { id, session } = await manager.createAgent(config, undefined, {
+    workspaceId: "retry-main",
+    labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+  });
+  const send = session!.startTurn.bind(session);
+  const start = vi.spyOn(session!, "startTurn");
+  start.mockRejectedValueOnce(new AgentTurnStartRejectedError("Rejected report"));
+  await expect(manager.runAgent(id, childReport)).rejects.toThrow("Rejected report");
+  expect(start.mock.calls[0]?.[0]).toContain(MAIN_CONTROL_PROMPT_HEADER);
+  start.mockImplementationOnce(async (prompt, options) => {
+    (session as TestAgentSession).pushEvent({
+      type: "timeline",
+      provider: "codex",
+      item: { type: "compaction", status: "completed" },
+    });
+    return send(prompt, options);
+  });
+  await manager.runAgent(id, childReport);
+  expect(latest(id)).toContain(MAIN_CONTROL_PROMPT_HEADER);
+  await manager.runAgent(id, childFinished);
+  expect(latest(id)).toContain(MAIN_CONTROL_PROMPT_HEADER);
+  await manager.runAgent(id, childFinished);
+  expect(latest(id)).toContain(MAIN_CONTROL_DRIFT_REMINDER);
+});
+
+test("Workspace Main Control steers preserve input blocks and leave the next full reinjection pending", async () => {
+  const { config, open } = dynamicContextTest();
+  const { manager } = open();
+  const { id, session } = await manager.createAgent(config, undefined, {
+    workspaceId: "steer-main",
+    labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+  });
+  const live = session as TestAgentSession;
+  const steer = vi.fn<NonNullable<AgentSession["steerActiveTurn"]>>(async () => ({
+    status: "accepted",
+  }));
+  session!.steerActiveTurn = steer;
+  const start = vi.spyOn(session!, "startTurn").mockResolvedValueOnce({ turnId: "active" });
+  const running = manager.runAgent(id, "Coordinate");
+  await manager.waitForAgentRunStart(id);
+  live.pushEvent({
+    type: "timeline",
+    provider: "codex",
+    turnId: "active",
+    item: { type: "compaction", status: "completed" },
+  });
+  const attachment = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" } as const;
+  const prompt = [{ type: "text" as const, text: "Review image" }, attachment];
+  await manager.steerAgentRun(id, prompt, { clientMessageId: "image-steer" });
+  expect(steer.mock.calls[0]?.[0]).toEqual([
+    { type: "text", text: expect.stringContaining(MAIN_CONTROL_DRIFT_REMINDER) },
+    attachment,
+  ]);
+  expect(prompt[0]).toEqual({ type: "text", text: "Review image" });
+  await manager.steerOrReplaceActiveTurn(id, childReport, { clientMessageId: "child-report" });
+  const report = String(steer.mock.calls[1]?.[0]);
+  expect(report).toContain(MAIN_CONTROL_DRIFT_REMINDER);
+  expect(stripMainControlPromptHeader(report, id)).toBe(childReport);
+  await manager.steerAgentRun(id, "/compact");
+  expect(steer.mock.calls[2]?.[0]).toBe("/compact");
+  await manager.steerAgentRun(id, "Peer", { turnAuthorization: "peer-read-only" });
+  expect(steer.mock.calls[3]?.[0]).toBe("Peer");
+  live.pushEvent({ type: "turn_completed", provider: "codex", turnId: "active" });
+  await running;
+  await manager.runAgent(id, "Next");
+  expect(start.mock.lastCall?.[0]).toContain(MAIN_CONTROL_PROMPT_HEADER);
+  expect(JSON.stringify(manager.getTimeline(id))).not.toContain(MAIN_CONTROL_DRIFT_REMINDER);
+});
 
 test("dynamic context sends both first-turn prefixes when their combined size exceeds 16 KiB", async () => {
   const { root, config, home, open, latest } = dynamicContextTest();

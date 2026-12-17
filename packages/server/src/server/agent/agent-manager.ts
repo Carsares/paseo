@@ -369,6 +369,9 @@ import {
   MAIN_CONTROL_DOWNGRADE_NOTICE,
   MAIN_CONTROL_WRITE_DENIAL,
   MAIN_CONTROL_PROMPT_HEADER,
+  MAIN_CONTROL_DRIFT_REMINDER,
+  MAIN_CONTROL_REMINDER_HEADER,
+  WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
   mainControlPromptEnd,
   type PaseoToolPolicy,
   stripMainControlPromptHeader,
@@ -388,7 +391,11 @@ import {
   PROJECT_MAIN_READONLY_CHILD_PROMPT_SUFFIX,
   type ProjectMainPromptOptions,
 } from "./project-main-prompt.js";
-import { resolveDynamicContext, type DynamicContextBaseline } from "./dynamic-context-tracker.js";
+import {
+  resolveDynamicContext,
+  withMainControlFingerprint,
+  type DynamicContextBaseline,
+} from "./dynamic-context-tracker.js";
 import {
   ProviderSubagentStore,
   type ProviderSubagentDescriptor,
@@ -441,6 +448,31 @@ function submittedPromptText(prompt: AgentPromptInput): string {
     .flatMap((block) => (block.type === "text" && !("mimeType" in block) ? [block.text] : []))
     .join("\n")
     .trim();
+}
+
+function isWorkspaceMain(labels: HierarchyAgent["labels"]): boolean {
+  return (
+    isMainControlAgentLabels(labels) &&
+    !isProjectMainReadOnly(labels) &&
+    !getParentAgentIdFromLabels(labels)
+  );
+}
+
+function prefixProviderPrompt(prompt: AgentPromptInput, prefix: string): AgentPromptInput {
+  if (!prefix) return prompt;
+  if (typeof prompt === "string") return prefix + prompt;
+  const [first, ...rest] = prompt;
+  return first?.type === "text" && !("mimeType" in first)
+    ? [{ ...first, text: prefix + first.text }, ...rest]
+    : [{ type: "text", text: prefix }, ...prompt];
+}
+
+function mainControlEnvelope(
+  agentId: string,
+  instructions: string,
+  header = MAIN_CONTROL_PROMPT_HEADER,
+): string {
+  return header + "\n" + instructions + mainControlPromptEnd(agentId) + "\n\n";
 }
 
 function withParentReportDispatch(prompt: AgentPromptInput, dispatch: ParentReportDispatch) {
@@ -809,6 +841,7 @@ interface TurnPromptContext {
   developerUpdates: string;
   refreshSkills: boolean;
   fingerprints?: DynamicContextBaseline;
+  mainDelivery?: { version: number; instructions: string };
   downgradeNotice: boolean;
   residentSpecialists: string;
   taskLedger: string | undefined;
@@ -2410,6 +2443,15 @@ export class AgentManager {
   private readonly dynamicContextFingerprints = new WeakMap<AgentSession, DynamicContextBaseline>();
   private readonly pendingMainControlDowngrade = new Set<string>();
   private readonly promptedResidentSpecialists = new WeakMap<AgentSession, string>();
+  // Each newly opened provider session starts unconfirmed, including cold resumes.
+  private readonly mainControlDelivery = new WeakMap<
+    AgentSession,
+    {
+      version: number;
+      delivered?: string;
+      lastCompactionTurn?: string;
+    }
+  >();
   private readonly promptedTaskLedger = new WeakMap<
     AgentSession,
     { sessionId: string | undefined; text: string }
@@ -7874,7 +7916,7 @@ export class AgentManager {
       }
       throw error;
     } finally {
-      this.invalidateMainControlChildren(changingIds);
+      this.invalidateMainControlSessions(changingIds);
       for (const id of changingIds) {
         this.mainControlRoleUpdates.delete(id);
         this.hierarchySessionUpdates.delete(id);
@@ -7882,12 +7924,17 @@ export class AgentManager {
     }
   }
 
-  private invalidateMainControlChildren(changingIds: readonly string[]): void {
+  private invalidateMainControlSessions(changingIds: readonly string[]): void {
     if (!changingIds.length) return;
     // Also invalidate an opening session that already read the old hierarchy and
     // won't be in the live map until its provider has finished opening.
     for (const id of changingIds) {
       this.mainControlRoleVersions.set(id, (this.mainControlRoleVersions.get(id) ?? 0) + 1);
+      const main = this.agents.get(id);
+      if (main) {
+        this.mainControlDelivery.delete(main.session);
+        this.markHierarchySessionForRefresh(main, true);
+      }
     }
     for (const child of this.agents.values()) {
       const parentId = this.localHierarchyParentId(child.labels);
@@ -12054,13 +12101,7 @@ export class AgentManager {
     if (context.taskLedger) {
       prefixParts.push(`${context.taskLedger}\n\n`);
     }
-    const prefix = prefixParts.join("");
-    if (!prefix) return providerPrompt;
-    if (typeof providerPrompt === "string") return prefix + providerPrompt;
-    const [first, ...rest] = providerPrompt;
-    return first?.type === "text" && !("mimeType" in first)
-      ? [{ ...first, text: prefix + first.text }, ...rest]
-      : [{ type: "text", text: prefix }, ...providerPrompt];
+    return prefixProviderPrompt(providerPrompt, prefixParts.join(""));
   }
 
   private prepareTopicProviderPrompt(
@@ -12145,6 +12186,33 @@ export class AgentManager {
     }
   }
 
+  private applyMainControlTurnContext(
+    agent: ActiveManagedAgent,
+    context: TurnPromptContext,
+    internal: boolean,
+  ): string {
+    const state = this.mainControlDelivery.get(agent.session);
+    const instructions = buildMainControlInstructions(this.mainControlAppendSystemPrompt);
+    if (state?.delivered !== instructions) {
+      context.mainDelivery = { version: state?.version ?? 0, instructions };
+      context.mainControl = mainControlEnvelope(agent.id, instructions);
+      if (internal)
+        context.fingerprints = withMainControlFingerprint(
+          this.turnFingerprints(agent),
+          instructions,
+        );
+      return instructions;
+    }
+    // Codex and Claude supply both durable instructions and live compaction boundaries.
+    if (internal || !["codex", "claude"].includes(this.adapterOf(agent.provider)))
+      context.mainControl = mainControlEnvelope(
+        agent.id,
+        internal ? MAIN_CONTROL_DRIFT_REMINDER : WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
+        MAIN_CONTROL_REMINDER_HEADER,
+      );
+    return instructions;
+  }
+
   private async resolveTurnPromptContext(
     agent: ActiveManagedAgent,
     prompt: AgentPromptInput,
@@ -12165,20 +12233,27 @@ export class AgentManager {
     const text = submittedPromptText(prompt);
     const messages = parseAgentMessages(text);
     const command = messages?.length === 1 ? messages[0]!.text : text;
+    const isMain = isWorkspaceMain(agent.labels);
     if (
       agent.internal ||
       options?.recoveryIntent ||
       options?.turnAuthorization === "peer-read-only" ||
-      messages?.every(({ source }) => source !== null) ||
-      /^\/compact(?:\s|$)/.test(command.trimStart())
-    ) {
+      (isMain ? isSlashCommandPromptText(command) : /^\/compact(?:\s|$)/.test(command.trimStart()))
+    )
+      return { context, ledger: undefined };
+    const internal = messages?.every(({ source }) => source !== null) === true;
+    const workspaceMain = isMain ? this.applyMainControlTurnContext(agent, context, internal) : "";
+    if (internal) {
+      if (!isMain && this.hasPendingMainControlDowngrade(agent)) {
+        context.downgradeNotice = true;
+        context.fingerprints = withMainControlFingerprint(this.turnFingerprints(agent), "");
+      }
       return { context, ledger: undefined };
     }
 
     const projectMain = isProjectMain(agent.labels);
-    const isMain = isMainControlAgentLabels(agent.labels) && !projectMain;
     const [dynamic, residentSpecialists, ledger] = await Promise.all([
-      this.readTurnDynamicContext(agent),
+      this.readTurnDynamicContext(agent, workspaceMain, context),
       isMain ? this.residentSpecialistsPrompt(agent) : "",
       projectMain ? undefined : this.workspaceTaskLedgerPrompt(agent, prompt),
     ]);
@@ -12188,22 +12263,34 @@ export class AgentManager {
     return { context, ledger };
   }
 
-  private async readTurnDynamicContext(agent: ActiveManagedAgent) {
-    const persisted =
+  private turnFingerprints(agent: ActiveManagedAgent) {
+    return (
       this.dynamicContextFingerprints.get(agent.session) ??
-      agent.persistence?.metadata?.dynamicContext;
+      agent.persistence?.metadata?.dynamicContext
+    );
+  }
+
+  private hasPendingMainControlDowngrade(agent: ActiveManagedAgent): boolean {
+    return Boolean(
+      agent.pendingMainControlDowngrade || this.pendingMainControlDowngrade.has(agent.id),
+    );
+  }
+
+  private async readTurnDynamicContext(
+    agent: ActiveManagedAgent,
+    workspaceMain: string,
+    context: TurnPromptContext,
+  ) {
+    const persisted = this.turnFingerprints(agent);
     const profileId = getAgentProfileIdFromLabels(agent.labels);
     const role =
       profileId && this.getAgentProfile
         ? (this.getAgentProfile(profileId)?.rolePrompt ?? "")
         : (agent.config.systemPrompt ?? "");
-    const main = await this.currentMainControlInstructions(agent);
-    const downgradeNotice =
-      !main &&
-      Boolean(agent.pendingMainControlDowngrade || this.pendingMainControlDowngrade.has(agent.id));
-    const mainEnvelope = main
-      ? `${MAIN_CONTROL_PROMPT_HEADER}\n${main}${mainControlPromptEnd(agent.id)}\n\n`
-      : "";
+    const main = workspaceMain || (await this.projectMainInstructions(agent));
+    const downgradeNotice = !main && this.hasPendingMainControlDowngrade(agent);
+    // Workspace Main is delivered independently, even if its first turn was an internal report.
+    const mainEnvelope = main && !workspaceMain ? mainControlEnvelope(agent.id, main) : "";
     const dynamic = await resolveDynamicContext(
       {
         cwd: agent.cwd,
@@ -12213,7 +12300,7 @@ export class AgentManager {
         daemon: this.appendSystemPrompt.trim(),
         main,
       },
-      persisted,
+      context.mainDelivery ? withMainControlFingerprint(persisted, main) : persisted,
       {
         agentId: agent.id,
         initial: !this.resumedProviderSessions.has(agent.session),
@@ -12223,24 +12310,21 @@ export class AgentManager {
     );
     return {
       ...dynamic,
+      mainEnvelope: context.mainControl || dynamic.mainEnvelope,
       downgradeNotice,
       fingerprintsChanged: JSON.stringify(persisted) !== JSON.stringify(dynamic.fingerprints),
     };
   }
 
-  private async currentMainControlInstructions(agent: ActiveManagedAgent): Promise<string> {
-    if (isProjectMain(agent.labels)) {
-      const workspace = await this.workspaceRegistry!.get(agent.workspaceId!);
-      if (!workspace) throw new Error("Project Main Control workspace not found.");
-      return buildProjectMainSystemPrompt({
-        projectId: workspace.projectId,
-        workspaceId: workspace.workspaceId,
-        ...(await this.readProjectMainPromptContext?.(workspace.projectId)),
-      });
-    }
-    return isMainControlAgentLabels(agent.labels)
-      ? buildMainControlInstructions(this.mainControlAppendSystemPrompt)
-      : "";
+  private async projectMainInstructions(agent: ActiveManagedAgent): Promise<string> {
+    if (!isProjectMain(agent.labels)) return "";
+    const workspace = await this.workspaceRegistry!.get(agent.workspaceId!);
+    if (!workspace) throw new Error("Project Main Control workspace not found.");
+    return buildProjectMainSystemPrompt({
+      projectId: workspace.projectId,
+      workspaceId: workspace.workspaceId,
+      ...(await this.readProjectMainPromptContext?.(workspace.projectId)),
+    });
   }
 
   private renderTurnDynamicContext(
@@ -12283,6 +12367,16 @@ export class AgentManager {
     }
     if (context.residentSpecialists) {
       this.promptedResidentSpecialists.set(session, context.residentSpecialists);
+    }
+    if (context.mainDelivery) {
+      const state = this.mainControlDelivery.get(session);
+      if ((state?.version ?? 0) === context.mainDelivery.version) {
+        this.mainControlDelivery.set(session, {
+          ...state,
+          version: context.mainDelivery.version,
+          delivered: context.mainDelivery.instructions,
+        });
+      }
     }
     if (context.fingerprints) {
       this.dynamicContextFingerprints.set(session, context.fingerprints);
@@ -13690,7 +13784,11 @@ export class AgentManager {
     canLaunchForRead?: (provider: AgentProvider) => boolean,
   ): Promise<void> {
     const agent = this.agents.get(agentId);
-    if (!agent?.persistence || !agent.capabilities.supportsSessionPersistence) {
+    if (
+      !agent ||
+      (!agent.persistence && !this.pendingHierarchySessionReloads.has(agentId)) ||
+      !agent.capabilities.supportsSessionPersistence
+    ) {
       this.pendingHierarchySessionReloads.delete(agentId);
       return;
     }
@@ -13769,8 +13867,14 @@ export class AgentManager {
     }
   }
 
-  private markHierarchySessionForRefresh(agent: ManagedAgent): void {
-    if (agent.persistence && agent.capabilities.supportsSessionPersistence) {
+  private markHierarchySessionForRefresh(
+    agent: ManagedAgent,
+    refreshBeforeFirstTurn = false,
+  ): void {
+    if (
+      (agent.persistence || refreshBeforeFirstTurn) &&
+      agent.capabilities.supportsSessionPersistence
+    ) {
       this.pendingHierarchySessionReloads.add(agent.id);
     }
   }
@@ -13872,7 +13976,13 @@ export class AgentManager {
     prompt: AgentPromptInput,
     options?: StreamAgentOptions,
     promptStart?: ForegroundPromptStart,
+    reservation?: PendingForegroundRun,
   ): AsyncGenerator<AgentStreamEvent> {
+    if (reservation) {
+      if (reservation.settled) return;
+      // Hand admission to the lifecycle lane before reloading the idle provider.
+      this.runs.settleForegroundRun(agentId, reservation.token);
+    }
     await this.ensureInteractiveSession(agentId);
     yield* this.streamAgent(agentId, prompt, options, promptStart);
   }
@@ -14771,7 +14881,11 @@ export class AgentManager {
     assertNoFileRewind(this, existingAgent.cwd);
     if (this.needsInteractiveSessionForRun(existingAgent)) {
       if (peerReadOnly) throw peerRecipientRequiresOpenSession();
-      return this.streamAfterHistoryLoad(agentId, prompt, options, promptStart);
+      // A role change must see this turn even before the caller consumes its iterator.
+      const reservation = this.needsHierarchySessionReload(agentId)
+        ? this.runs.createPendingRun(agentId)
+        : undefined;
+      return this.streamAfterHistoryLoad(agentId, prompt, options, promptStart, reservation);
     }
     if (admitScheduledSession) {
       admitScheduledSession();
@@ -15019,6 +15133,29 @@ export class AgentManager {
     return this.replaceRunInForegroundLane(agentId, prompt, options, promptStart);
   }
 
+  private prepareMainControlSteer(
+    agent: ActiveManagedAgent,
+    original: AgentPromptInput,
+    providerPrompt: AgentPromptInput,
+    options?: AgentSteerOptions,
+  ): AgentPromptInput {
+    if (
+      !isWorkspaceMain(agent.labels) ||
+      agent.internal ||
+      options?.turnAuthorization ||
+      options?.recoveryIntent
+    )
+      return providerPrompt;
+    const text = submittedPromptText(original);
+    const messages = parseAgentMessages(text);
+    if (isSlashCommandPromptText(messages?.length === 1 ? messages[0]!.text : text))
+      return providerPrompt;
+    return prefixProviderPrompt(
+      providerPrompt,
+      mainControlEnvelope(agent.id, MAIN_CONTROL_DRIFT_REMINDER, MAIN_CONTROL_REMINDER_HEADER),
+    );
+  }
+
   async steerAgentRun(
     agentId: string,
     prompt: AgentPromptInput,
@@ -15032,10 +15169,13 @@ export class AgentManager {
     }
     const result = await this.runSteerAdmission(agent, expectedTurnId, async () => {
       this.revokeHumanPromptRun(agentId);
-      const admission = await agent.session.steerActiveTurn!(prompt, {
-        ...options,
-        expectedTurnId,
-      });
+      const admission = await agent.session.steerActiveTurn!(
+        this.prepareMainControlSteer(agent, prompt, prompt, options),
+        {
+          ...options,
+          expectedTurnId,
+        },
+      );
       if (admission.status === "accepted") {
         await this.recordAcceptedSteer(
           agent,
@@ -15132,7 +15272,12 @@ export class AgentManager {
                   this.revokeHumanPromptRun(agentId);
                 if (!agent.session.tracksSteerSubmission) submit();
                 return agent.session.steerActiveTurn!(
-                  legacyReport?.prompt(providerPrompt) ?? providerPrompt,
+                  this.prepareMainControlSteer(
+                    agent,
+                    prompt,
+                    legacyReport?.prompt(providerPrompt) ?? providerPrompt,
+                    options,
+                  ),
                   {
                     ...options,
                     expectedTurnId,
@@ -19218,6 +19363,26 @@ export class AgentManager {
     });
   }
 
+  private noteMainControlCompaction(
+    agent: ActiveManagedAgent,
+    item: AgentTimelineItem,
+    turnId: string | undefined,
+  ): void {
+    if (
+      item.type !== "compaction" ||
+      item.status !== "completed" ||
+      !isWorkspaceMain(agent.labels) ||
+      this.historySessions.has(agent.session)
+    )
+      return;
+    const state = this.mainControlDelivery.get(agent.session);
+    if (turnId && state?.lastCompactionTurn === turnId) return;
+    this.mainControlDelivery.set(agent.session, {
+      version: (state?.version ?? 0) + 1,
+      lastCompactionTurn: turnId,
+    });
+  }
+
   private async onStreamTimelineEvent(params: {
     agent: ActiveManagedAgent;
     event: Extract<AgentStreamEvent, { type: "timeline" }>;
@@ -19245,6 +19410,8 @@ export class AgentManager {
         continue;
       }
 
+      // Child timelines are routed by dispatchSessionEvent before reaching this path.
+      this.noteMainControlCompaction(agent, item, event.turnId);
       this.recordAndDispatchTimelineItem(agent.id, item, event.provider, event.turnId, {
         ...(event.topicKey ? { topicKey: event.topicKey } : {}),
         ...(event.taskId ? { taskId: event.taskId } : {}),
@@ -20819,10 +20986,12 @@ export class AgentManager {
     const agent = { id: agentId, labels: options.labels };
     const readAgent = (id: string) => (id === agentId ? agent : hierarchy.get(id));
     const depth = computeAgentDepth(agentId, readAgent);
-    // Main Control instructions are always injected via turn-prefix envelopes after native layers 1-3.
+    // Only the stable coordinator contract belongs in the provider session.
     let hierarchyPrompt = "";
     if (isProjectMainChild(agent.labels)) {
       hierarchyPrompt = PROJECT_MAIN_READONLY_CHILD_PROMPT_SUFFIX;
+    } else if (isWorkspaceMain(agent.labels)) {
+      hierarchyPrompt = WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES;
     } else if (!isMainControlAgentLabels(agent.labels)) {
       hierarchyPrompt = buildHierarchyAppendSystemPrompt({
         agent,

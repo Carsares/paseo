@@ -47,6 +47,7 @@ import {
   hasReservedHierarchyLabels,
   isMainControlWritePermissionBlocked,
   MAIN_CONTROL_DOWNGRADE_NOTICE,
+  WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
   REMOTE_HIERARCHY_DEPTH_LABEL,
   resolveInheritedHierarchyMode,
   stripMainControlPromptHeader,
@@ -247,7 +248,8 @@ it("preserves options in place and sends Main Control instructions on the first 
       expect.stringMatching(/^\[Workspace Main Control Instructions\]/),
     );
     expect(providerPrompts[0]).toEqual(expect.stringContaining("summarize_workspace_agents"));
-    expect(providerPrompts[1]).toBe("Second");
+    expect(providerPrompts[1]).toContain(WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES);
+    expect(stripMainControlPromptHeader(String(providerPrompts[1]), agent.id)).toBe("Second");
     expect(
       manager
         .getTimeline(agent.id)
@@ -1335,7 +1337,7 @@ it("starts a new prompt on the updated session when a Main Control switch is in 
       releaseSave.resolve();
       await switchRole;
       await expect(run).resolves.toMatchObject({ canceled: false });
-      expect(manager.getAgent(agent.id)?.session).toBe(session);
+      expect(manager.getAgent(agent.id)?.session).not.toBe(session);
       expect(manager.getAgent(agent.id)?.currentModeId).toBe("workspace-write");
     } finally {
       spy.mockRestore();
@@ -1361,6 +1363,10 @@ it("refreshes both sets of direct children before their next turns after switchi
       (launchedConfigs.get("codex") ?? []).filter((config) => config.title === title);
 
     await manager.setAgentMainControl(first.id, true);
+    await manager.runAgent(first.id, "Coordinate the first task");
+    expect(getLaunches("First").at(-1)?.daemonAppendSystemPrompt).toBe(
+      WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
+    );
     expect(getLaunches("First child")).toHaveLength(1);
     await manager.runAgent(firstChild.id, "Work as a lead");
     expect(getLaunches("First child").at(-1)?.daemonAppendSystemPrompt).toContain(
@@ -1377,6 +1383,12 @@ it("refreshes both sets of direct children before their next turns after switchi
       const events = await Array.fromAsync(existingTurn);
       expect(events.some((event) => event.type === "turn_completed")).toBe(true);
     }
+    await manager.runAgent(first.id, "Return to ordinary work");
+    await manager.runAgent(next.id, "Coordinate the next task");
+    expect(getLaunches("First").at(-1)?.daemonAppendSystemPrompt).toBeUndefined();
+    expect(getLaunches("Next").at(-1)?.daemonAppendSystemPrompt).toBe(
+      WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
+    );
     await manager.runAgent(firstChild.id, "Work without the lead role");
     await manager.runAgent(nextChild.id, "Work as a lead");
     expect(getLaunches("First child")).toHaveLength(3);

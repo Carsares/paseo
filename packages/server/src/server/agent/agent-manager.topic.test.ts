@@ -59,6 +59,9 @@ import {
 import { AgentStorage } from "./agent-storage.js";
 import {
   MAIN_CONTROL_PROMPT_HEADER,
+  MAIN_CONTROL_DRIFT_REMINDER,
+  WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
+  stripMainControlPromptHeader,
   mainControlPromptEnd,
   TASK_ID_LABEL,
   TOPIC_ROOT_MESSAGE_ID_LABEL,
@@ -187,7 +190,9 @@ test("ACP Main Control instructions are injected once via turn envelope for a le
   expect(onStartTurn.mock.calls[0]?.[0]).toMatch(/^\[Workspace Main Control Instructions\]\n/);
   expect(onStartTurn.mock.calls[0]?.[0]).toContain(frozenInstructions);
   expect(onStartTurn.mock.calls[0]?.[0]).toContain("Legacy workspace request");
-  expect(onStartTurn.mock.calls[0]?.[1]?.daemonAppendSystemPrompt).toBeUndefined();
+  expect(onStartTurn.mock.calls[0]?.[1]?.daemonAppendSystemPrompt).toBe(
+    WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
+  );
 
   const second = await sendPromptToAgent({
     ...send,
@@ -198,7 +203,10 @@ test("ACP Main Control instructions are injected once via turn envelope for a le
   await second.started;
   await vi.waitFor(() => expect(manager.hasInFlightRun(main.id)).toBe(false));
   expect(onStartTurn).toHaveBeenCalledTimes(2);
-  expect(onStartTurn.mock.calls[1]?.[0]).toBe("Second legacy request");
+  expect(onStartTurn.mock.calls[1]?.[0]).toContain(WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES);
+  expect(stripMainControlPromptHeader(onStartTurn.mock.calls[1]?.[0], main.id)).toBe(
+    "Second legacy request",
+  );
 });
 
 async function acpTaskScenario(negotiated: boolean, stdioCommand?: string[]) {
@@ -1316,6 +1324,7 @@ test("model receives topic context for human turns and steer, with privacy chang
     await expect(followUp("Second question", "second")).resolves.toEqual({
       disposition: "steered",
     });
+    expect(steer.mock.lastCall?.[0]).toContain(MAIN_CONTROL_DRIFT_REMINDER);
     expect(steer).toHaveBeenLastCalledWith(
       expect.stringContaining(topicSummary),
       expect.anything(),
@@ -1327,7 +1336,10 @@ test("model receives topic context for human turns and steer, with privacy chang
     await expect(followUp("Private follow-up", "third")).resolves.toEqual({
       disposition: "steered",
     });
-    expect(steer).toHaveBeenLastCalledWith("Private follow-up", expect.anything());
+    expect(steer.mock.lastCall?.[0]).toContain(MAIN_CONTROL_DRIFT_REMINDER);
+    expect(stripMainControlPromptHeader(String(steer.mock.lastCall?.[0]), record.id)).toBe(
+      "Private follow-up",
+    );
 
     readWorkspace.mockClear();
     await expect(
@@ -1340,7 +1352,10 @@ test("model receives topic context for human turns and steer, with privacy chang
       }),
     ).resolves.toEqual({ disposition: "steered" });
     expect(readWorkspace).not.toHaveBeenCalled();
-    expect(steer).toHaveBeenLastCalledWith("Daemon context", expect.anything());
+    expect(steer.mock.lastCall?.[0]).toContain(MAIN_CONTROL_DRIFT_REMINDER);
+    expect(stripMainControlPromptHeader(String(steer.mock.lastCall?.[0]), record.id)).toBe(
+      "Daemon context",
+    );
     const userMessages = (await manager.getTimelineRows(record.id)).flatMap(({ item }) =>
       item.type === "user_message" ? [item.text] : [],
     );

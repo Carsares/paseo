@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES } from "../hierarchy-policy.js";
 import { CodexInstructionSnapshot } from "./codex/instruction-snapshot.js";
 import { CodexAppServerRpcError } from "./codex/app-server-transport.js";
 
@@ -1650,6 +1651,37 @@ describe("Codex app-server provider", () => {
       appServer.assertNoErrors();
     } finally {
       await session.close();
+    }
+  });
+
+  test("Workspace Main Control reaches Codex thread start and resume as developer instructions", async () => {
+    const config = createConfig({
+      daemonAppendSystemPrompt: WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
+    });
+    const server = createFakeCodexAppServer();
+    const first = await createProviderWithFakeAppServer(server).createSession(config);
+    const started = waitForNextEvent(first, "thread_started");
+    await first.startTurn("first");
+    await server.waitForTurnStart();
+    server.startsTurn({ threadId: "thread-1" });
+    await started;
+    const handle = first.describePersistence()!;
+    await first.close();
+    const second = createFakeCodexAppServer();
+    const resumed = await createProviderWithFakeAppServer(second).resumeSession(handle, config);
+    try {
+      expect(
+        server.requests().find(({ method }) => method === "thread/start")?.params,
+      ).toMatchObject({
+        developerInstructions: WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
+      });
+      expect(
+        second.requests().find(({ method }) => method === "thread/resume")?.params,
+      ).toMatchObject({
+        developerInstructions: WORKSPACE_MAIN_CONTROL_PERSISTENT_RULES,
+      });
+    } finally {
+      await resumed.close();
     }
   });
 
