@@ -102,6 +102,7 @@ import { applyHierarchyPaseoToolPolicy } from "./hierarchy-policy.js";
 import { DurableItemStore } from "../durable-items/store.js";
 import { enqueueRecoverableAgentMessage } from "../session.js";
 import { readWorkspaceSituation } from "./workspace-situation.js";
+import { DEFAULT_MODES as CLAUDE_DEFAULT_MODES } from "./providers/claude/agent.js";
 
 const AGENT_WORKSPACE_CREATION_ERROR =
   "Agent sessions cannot create a project or workspace. Subagents must reuse the current workspace.";
@@ -303,6 +304,7 @@ function buildAgentManagerSpies() {
       events: (messageId: string) => [taskEvent(agentId, "dispatched", 0, "running", messageId)],
       close: () => {},
     })),
+    captureInitialMentionDelegation: vi.fn().mockReturnValue(undefined),
     readTaskAgentReuse: vi.fn<AgentManager["readTaskAgentReuse"]>(
       (_caller, _workspace, _participant, live, stored) =>
         taskReuseDecision({
@@ -470,10 +472,7 @@ function configureOpenCodeProviderStub(
   stub: ProviderSnapshotManagerStub,
   options: ConfigureOpenCodeProviderStubOptions = {},
 ): void {
-  const claudeModes: AgentMode[] = [
-    { id: "default", label: "Default", description: "Ask first" },
-    { id: "bypassPermissions", label: "Bypass", description: "No prompts", isUnattended: true },
-  ];
+  const claudeModes: AgentMode[] = CLAUDE_DEFAULT_MODES;
   const codexModes: AgentMode[] = [
     { id: "default", label: "Default", description: "Default" },
     { id: "auto", label: "Auto", description: "Auto" },
@@ -3673,6 +3672,180 @@ describe("create_agent MCP tool", () => {
     expect(spies.agentManager.createAgent).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps an explicit cross-provider child mode within a restricted Claude parent", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    spies.agentManager.getAgent.mockReturnValue({
+      id: "parent-agent",
+      config: {},
+      cwd: existingCwd,
+      workspaceId: "wks_parent",
+      provider: "claude",
+      availableModes: CLAUDE_DEFAULT_MODES,
+      currentModeId: "default",
+    } as ManagedAgent);
+    spies.agentManager.createAgent.mockResolvedValue({
+      id: "child-agent",
+      cwd: existingCwd,
+      lifecycle: "idle",
+      currentModeId: "auto",
+      availableModes: [],
+      config: { title: "Child" },
+    } as ManagedAgent);
+    const { manager: providerSnapshotManager } = createOpenCodeManager();
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager,
+      callerAgentId: "parent-agent",
+      logger,
+    });
+    const tool = registeredTool(server, "create_agent");
+
+    await tool.handler({
+      ...subagentCurrentWorkspace(),
+      title: "Safe Codex child",
+      provider: "codex/gpt-5.4",
+      settings: { modeId: "auto" },
+      initialPrompt: "Do work",
+    });
+    expect(spies.agentManager.createAgent).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: "codex", modeId: "auto" }),
+      undefined,
+      expect.any(Object),
+    );
+
+    await expect(
+      tool.handler({
+        ...subagentCurrentWorkspace(),
+        title: "Unsafe Codex child",
+        provider: "codex/gpt-5.4",
+        settings: { modeId: "full-access" },
+        initialPrompt: "Do work",
+      }),
+    ).rejects.toThrow("Cannot map the parent's permission settings");
+    expect(spies.agentManager.createAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(CLAUDE_DEFAULT_MODES.map((mode) => mode.id))(
+    "resolves profile defaults within the Claude %s permission ceiling",
+    async (parentMode) => {
+      const { agentManager, agentStorage, spies } = createTestDeps();
+      const profiles: AgentProfile[] = [
+        {
+          id: "astra",
+          name: "Astra",
+          provider: "codex",
+          model: "gpt-6-astra",
+          modeId: "full-access",
+        },
+        {
+          id: "neon",
+          name: "Neon",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          modeId: "full-access",
+        },
+        {
+          id: "claude-full",
+          name: "Claude Full",
+          provider: "claude",
+          model: "claude-sonnet",
+          modeId: "bypassPermissions",
+        },
+      ];
+      spies.agentManager.getAgent.mockReturnValue({
+        id: "parent-agent",
+        config: {},
+        cwd: existingCwd,
+        workspaceId: "wks_parent",
+        provider: "claude",
+        availableModes: CLAUDE_DEFAULT_MODES,
+        currentModeId: parentMode,
+      } as ManagedAgent);
+      spies.agentManager.createAgent.mockImplementation(
+        async (config) =>
+          ({
+            id: `child-${spies.agentManager.createAgent.mock.calls.length}`,
+            cwd: existingCwd,
+            lifecycle: "idle",
+            currentModeId: config.modeId ?? null,
+            availableModes: [],
+            config,
+          }) as ManagedAgent,
+      );
+      const providerSnapshot = createOpenCodeManager();
+      const providerModes: Record<string, AgentMode[]> = {
+        codex: [
+          { id: "auto", label: "Auto" },
+          { id: "full-access", label: "Full access", isUnattended: true },
+        ],
+        antigravity: [{ id: "full-access", label: "Full access", isUnattended: true }],
+        claude: CLAUDE_DEFAULT_MODES,
+      };
+      providerSnapshot.stub.getProvider.mockImplementation(async (input) => ({
+        provider: input.provider,
+        status: "ready",
+        enabled: true,
+        modes: providerModes[input.provider] ?? [],
+      }));
+      providerSnapshot.stub.resolveCreateConfig.mockImplementation(async (input) => ({
+        modeId: input.requestedMode,
+        providerOptions: input.providerOptions,
+      }));
+      const server = await createAgentMcpServer({
+        agentManager,
+        agentStorage,
+        providerSnapshotManager: providerSnapshot.manager,
+        daemonConfigStore: daemonConfigStoreStub(profiles),
+        callerAgentId: "parent-agent",
+        logger,
+      });
+      const tool = registeredTool(server, "create_agent");
+      const outcomes: Array<{ profile: string; status: "created" | "rejected"; mode?: string }> =
+        [];
+
+      for (const profile of profiles) {
+        try {
+          await tool.handler({
+            ...subagentCurrentWorkspace(),
+            title: profile.name,
+            profileId: profile.id,
+            initialPrompt: "Do work",
+          });
+          const config = spies.agentManager.createAgent.mock.calls.at(-1)?.[0];
+          outcomes.push({ profile: profile.id, status: "created", mode: config?.modeId });
+        } catch {
+          outcomes.push({ profile: profile.id, status: "rejected" });
+        }
+      }
+
+      const expected =
+        parentMode === "bypassPermissions"
+          ? [
+              { profile: "astra", status: "created", mode: "full-access" },
+              { profile: "neon", status: "created", mode: "full-access" },
+              { profile: "claude-full", status: "created", mode: "bypassPermissions" },
+            ]
+          : [
+              {
+                profile: "astra",
+                status: "created",
+                mode: "auto",
+              },
+              { profile: "neon", status: "rejected" },
+              { profile: "claude-full", status: "rejected" },
+            ];
+      expect(outcomes).toEqual(expected);
+      if (parentMode === "plan") {
+        expect(spies.agentManager.createAgent.mock.calls[0]?.[0]).toMatchObject({
+          provider: "codex",
+          modeId: "auto",
+          providerOptions: { sandbox_mode: "read-only", approval_policy: "never" },
+        });
+      }
+    },
+  );
+
   it("inherits the parent's workspaceId when an MCP child is created in the parent's working tree", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "mcp-workspace-inherit-"));
     const storage = new AgentStorage(join(workdir, "agents"), logger);
@@ -3971,6 +4144,169 @@ describe("create_agent MCP tool", () => {
       expect.any(Object),
     );
   });
+
+  it.each(CLAUDE_DEFAULT_MODES.map((mode) => [mode.id, mode.isUnattended === true] as const))(
+    "uses Claude runtime mode metadata for cross-provider create_agent (%s)",
+    async (modeId, isUnattended) => {
+      const { agentManager, agentStorage, spies } = createTestDeps();
+      spies.agentManager.getAgent.mockReturnValue({
+        id: "parent-agent",
+        config: {},
+        cwd: existingCwd,
+        workspaceId: "wks_parent",
+        provider: "claude",
+        availableModes: CLAUDE_DEFAULT_MODES,
+        currentModeId: modeId,
+      } as ManagedAgent);
+      spies.agentManager.createAgent.mockResolvedValue({
+        id: "child-agent",
+        cwd: existingCwd,
+        lifecycle: "idle",
+        currentModeId: "full-access",
+        availableModes: [],
+        config: { title: "Child" },
+      } as ManagedAgent);
+
+      const providerSnapshot = createOpenCodeManager();
+      providerSnapshot.stub.resolveCreateConfig.mockImplementation(async (input) => ({
+        modeId: input.parent?.isUnattended ? "full-access" : undefined,
+        providerOptions: input.providerOptions,
+      }));
+      const server = await createAgentMcpServer({
+        agentManager,
+        agentStorage,
+        providerSnapshotManager: providerSnapshot.manager,
+        callerAgentId: "parent-agent",
+        logger,
+      });
+      const create = () =>
+        registeredTool(server, "create_agent").handler({
+          ...subagentCurrentWorkspace(),
+          title: `Codex child ${modeId}`,
+          provider: "codex/gpt-5.4",
+          initialPrompt: "Do work",
+        });
+
+      if (isUnattended) {
+        await expect(create()).resolves.toMatchObject({
+          structuredContent: { agentId: "parent-agent" },
+        });
+        expect(providerSnapshot.stub.resolveCreateConfig).toHaveBeenCalledWith(
+          expect.objectContaining({
+            parent: expect.objectContaining({
+              provider: "claude",
+              currentModeId: "bypassPermissions",
+              availableModes: expect.arrayContaining([
+                expect.objectContaining({ id: "bypassPermissions", isUnattended: true }),
+              ]),
+            }),
+          }),
+        );
+      } else {
+        await expect(create()).rejects.toThrow("Cannot map the parent's permission settings");
+        expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each(CLAUDE_DEFAULT_MODES.map((mode) => mode.id))(
+    "keeps Claude %s on Claude and rejects restricted modes for Antigravity",
+    async (modeId) => {
+      const { agentManager, agentStorage, spies } = createTestDeps();
+      spies.agentManager.getAgent.mockReturnValue({
+        id: "parent-agent",
+        config: {},
+        cwd: existingCwd,
+        workspaceId: "wks_parent",
+        provider: "claude",
+        availableModes: CLAUDE_DEFAULT_MODES,
+        currentModeId: modeId,
+      } as ManagedAgent);
+      spies.agentManager.createAgent.mockResolvedValue({
+        id: "child-agent",
+        cwd: existingCwd,
+        lifecycle: "idle",
+        currentModeId: modeId,
+        availableModes: CLAUDE_DEFAULT_MODES,
+        config: { title: "Child" },
+      } as ManagedAgent);
+      const providerSnapshot = createOpenCodeManager();
+      const antigravityModes: AgentMode[] = [
+        { id: "plan", label: "Plan" },
+        { id: "full-access", label: "Full Access", isUnattended: true },
+      ];
+      providerSnapshot.stub.listRegisteredProviderIds.mockReturnValue([
+        "claude",
+        "codex",
+        "opencode",
+        "antigravity",
+      ]);
+      providerSnapshot.stub.hasProvider.mockImplementation(
+        (provider) =>
+          provider === "antigravity" ||
+          provider === "claude" ||
+          provider === "codex" ||
+          provider === "opencode",
+      );
+      providerSnapshot.stub.listModes.mockImplementation(async (input) =>
+        (input as { provider: string }).provider === "antigravity"
+          ? antigravityModes
+          : CLAUDE_DEFAULT_MODES,
+      );
+      providerSnapshot.stub.resolveCreateConfig.mockImplementation(async (input) => ({
+        modeId:
+          input.parent?.provider === "claude" && input.parent.currentModeId === "bypassPermissions"
+            ? "full-access"
+            : input.requestedMode,
+        providerOptions: input.providerOptions,
+      }));
+      const server = await createAgentMcpServer({
+        agentManager,
+        agentStorage,
+        providerSnapshotManager: providerSnapshot.manager,
+        callerAgentId: "parent-agent",
+        logger,
+      });
+
+      await expect(
+        registeredTool(server, "create_agent").handler({
+          ...subagentCurrentWorkspace(),
+          title: `Claude child ${modeId}`,
+          provider: "claude/sonnet",
+          initialPrompt: "Do work",
+        }),
+      ).resolves.toMatchObject({ structuredContent: { agentId: "parent-agent" } });
+      expect(spies.agentManager.createAgent).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: "claude" }),
+        undefined,
+        expect.any(Object),
+      );
+
+      spies.agentManager.createAgent.mockClear();
+      const antigravityCreate = () =>
+        registeredTool(server, "create_agent").handler({
+          ...subagentCurrentWorkspace(),
+          title: `Antigravity child ${modeId}`,
+          provider: "antigravity/gemini-4-neon",
+          initialPrompt: "Do work",
+        });
+      if (modeId === "bypassPermissions") {
+        await expect(antigravityCreate()).resolves.toMatchObject({
+          structuredContent: { agentId: "parent-agent" },
+        });
+        expect(spies.agentManager.createAgent).toHaveBeenCalledWith(
+          expect.objectContaining({ provider: "antigravity", modeId: "full-access" }),
+          undefined,
+          expect.any(Object),
+        );
+      } else {
+        await expect(antigravityCreate()).rejects.toThrow(
+          "Cannot map the parent's permission settings",
+        );
+        expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
+      }
+    },
+  );
 });
 
 const HELD_TURN_CAPABILITIES = {

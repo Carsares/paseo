@@ -105,6 +105,7 @@ import type {
   AgentProvider,
   AgentTimelineItem,
 } from "../agent-sdk-types.js";
+import type { AgentProfile } from "@getpaseo/protocol/agent-profile";
 import type {
   AgentManager,
   AuthoritativeTopicAttribution,
@@ -876,6 +877,38 @@ const CHILD_PERMISSION_OPTIONS = new Set([
   "mainControlReadOnly",
   "auto_accept",
 ]);
+
+const READ_ONLY_CHILD_MODES = new Set(["plan", "read-only"]);
+const INTERACTIVE_CHILD_MODES = new Set(["default", "always-ask", "auto", "build", "agent"]);
+const EDIT_APPROVAL_CHILD_MODES = new Set(["acceptEdits", "accept-edits"]);
+const UNRESTRICTED_CHILD_MODES = new Set(["full-access", "bypassPermissions"]);
+
+function childModePermissionRank(mode: string | undefined): number | undefined {
+  if (!mode) return undefined;
+  if (READ_ONLY_CHILD_MODES.has(mode)) return 0;
+  if (INTERACTIVE_CHILD_MODES.has(mode)) return 1;
+  if (EDIT_APPROVAL_CHILD_MODES.has(mode)) return 2;
+  if (UNRESTRICTED_CHILD_MODES.has(mode)) return 3;
+  return undefined;
+}
+
+function isChildModeWithinParent(
+  parentMode: string | null | undefined,
+  requestedMode: string | undefined,
+  requestedOptions?: Record<string, unknown>,
+): boolean {
+  if (
+    parentMode === "plan" &&
+    requestedOptions?.sandbox_mode === "read-only" &&
+    requestedOptions.approval_policy === "never"
+  ) {
+    return true;
+  }
+  if (!requestedMode) return false;
+  const parentRank = childModePermissionRank(parentMode ?? undefined);
+  const childRank = childModePermissionRank(requestedMode);
+  return parentRank !== undefined && childRank !== undefined && childRank <= parentRank;
+}
 
 function isUnrestrictedChildOption(key: string, value: unknown): boolean {
   switch (key) {
@@ -5441,7 +5474,7 @@ function createToolCatalog(
 
   function assertProjectMainChildCreate(
     caller: HierarchyAgent | null,
-    settings: ReturnType<typeof resolveCreateToolProviderSettings>,
+    settings: Awaited<ReturnType<typeof resolveCreateToolProviderSettings>>,
     playbook: ReturnType<typeof resolveCreateLeadPlaybook>,
   ) {
     if (!isProjectMain(caller?.labels)) return;
@@ -5492,8 +5525,8 @@ function createToolCatalog(
       }
       const activePeerTurn = callerAgentId ? getActivePeerTurnContext(callerAgentId) : null;
       const baseProviderSettings = isProjectMain(callerSnapshot?.labels)
-        ? resolveProjectMainCreateSettings(parsedArgs)
-        : resolveCreateToolProviderSettings(parsedArgs);
+        ? await resolveProjectMainCreateSettings(parsedArgs)
+        : await resolveCreateToolProviderSettings(parsedArgs);
       assertProjectMainChildCreate(callerSnapshot, baseProviderSettings, resolvedPlaybook);
       const effectiveProviderSettings = activePeerTurn
         ? await enforcePeerReadOnlyCreateSettings(parsedArgs, baseProviderSettings)
@@ -5669,17 +5702,20 @@ function createToolCatalog(
     return profile;
   }
 
-  function resolveCreateToolProviderSettings(
+  async function resolveCreateToolProviderSettings(
     input: ResolvedCreateAgentToolArgs["parsedArgs"],
-  ): Pick<
-    CreateAgentFromMcpInput,
-    "provider" | "config" | "resident" | "mode" | "thinking" | "providerOptions"
+  ): Promise<
+    Pick<
+      CreateAgentFromMcpInput,
+      "provider" | "config" | "resident" | "mode" | "thinking" | "providerOptions"
+    >
   > {
     const profile = getCreateToolProfile(input.profileId);
     const { provider: providerId, model } = selectCreateToolProvider(input.provider, profile);
     const providerProfile = providerId === profile?.provider ? profile : undefined;
-    const mode = input.settings?.modeId ?? providerProfile?.modeId;
-    const requestedOptions = providerProfile
+    const explicitMode = input.settings?.modeId;
+    let mode = explicitMode ?? providerProfile?.modeId;
+    let requestedOptions = providerProfile
       ? {
           ...providerProfile.featureValues,
           ...providerProfile.options,
@@ -5687,6 +5723,14 @@ function createToolCatalog(
         }
       : input.settings?.features;
     const caller = resolveCallerAgent();
+    ({ mode, requestedOptions } = await resolveProfileChildPermission(
+      caller,
+      providerProfile,
+      providerId,
+      explicitMode,
+      mode,
+      requestedOptions,
+    ));
     const providerOptions = caller
       ? resolveChildPermissionOptions(caller, providerId, mode, requestedOptions)
       : requestedOptions;
@@ -5700,9 +5744,73 @@ function createToolCatalog(
     };
   }
 
-  function resolveProjectMainCreateSettings(
+  async function resolveProfileChildPermission(
+    caller: ManagedAgent | null,
+    profile: AgentProfile | undefined,
+    providerId: string,
+    explicitMode: string | undefined,
+    mode: string | undefined,
+    requestedOptions: Record<string, unknown> | undefined,
+  ): Promise<{ mode: string | undefined; requestedOptions: Record<string, unknown> | undefined }> {
+    if (
+      !caller ||
+      !profile ||
+      explicitMode !== undefined ||
+      providerId === caller.provider ||
+      !mode
+    ) {
+      return { mode, requestedOptions };
+    }
+    const parentMode = resolveInheritedHierarchyMode(
+      caller.currentModeId ?? caller.config.modeId,
+      caller.labels,
+    );
+    if (!UNRESTRICTED_CHILD_MODES.has(mode) || isChildModeWithinParent(parentMode, mode)) {
+      return { mode, requestedOptions };
+    }
+    const targetModes = (
+      await providerSnapshotManager
+        .getProvider({ cwd: caller.cwd, provider: providerId, wait: false })
+        .catch(() => null)
+    )?.modes;
+    const parentRank = childModePermissionRank(parentMode ?? undefined);
+    const safeMode = targetModes
+      ?.filter((candidate) => {
+        const rank = childModePermissionRank(candidate.id);
+        return (
+          rank !== undefined &&
+          parentRank !== undefined &&
+          rank <= parentRank &&
+          !candidate.isUnattended
+        );
+      })
+      .sort(
+        (left, right) =>
+          (childModePermissionRank(right.id) ?? -1) - (childModePermissionRank(left.id) ?? -1),
+      )[0]?.id;
+    if (safeMode) return { mode: safeMode, requestedOptions };
+    if (
+      parentMode === "plan" &&
+      providerId === "codex" &&
+      targetModes?.some((entry) => entry.id === "auto")
+    ) {
+      return {
+        mode: "auto",
+        requestedOptions: {
+          ...requestedOptions,
+          sandbox_mode: "read-only",
+          approval_policy: "never",
+        },
+      };
+    }
+    throw new PaseoToolInputError(
+      "Cannot safely inherit the parent's permission settings for this agent profile.",
+    );
+  }
+
+  async function resolveProjectMainCreateSettings(
     input: ResolvedCreateAgentToolArgs["parsedArgs"],
-  ): ReturnType<typeof resolveCreateToolProviderSettings> {
+  ): Promise<Awaited<ReturnType<typeof resolveCreateToolProviderSettings>>> {
     const profile = getCreateToolProfile(input.profileId);
     const requested = input.provider ? resolveRequiredProviderModel(input.provider) : profile;
     const model = requested?.provider === "codex" ? requested.model : undefined;
@@ -5742,15 +5850,25 @@ function createToolCatalog(
       ([key, value]) => !isUnrestrictedChildOption(key, value),
     );
     if (!sameProvider) {
-      if (!parentUnrestricted || restrictedOptions) {
+      if (
+        restrictedOptions ||
+        (!parentUnrestricted &&
+          !isChildModeWithinParent(parentMode, requestedMode, requestedOptions))
+      ) {
         throw new PaseoToolInputError(
           "Cannot map the parent's permission settings to a different provider.",
         );
       }
       return requestedOptions;
     }
-    const readOnly = requestedMode === "plan" || requestedMode === "read-only";
-    if (requestedMode && requestedMode !== parentMode && !parentUnrestricted && !readOnly) {
+    const readOnly = requestedMode !== undefined && READ_ONLY_CHILD_MODES.has(requestedMode);
+    if (
+      requestedMode &&
+      requestedMode !== parentMode &&
+      !parentUnrestricted &&
+      !readOnly &&
+      !isChildModeWithinParent(parentMode, requestedMode)
+    ) {
       throw new PaseoToolInputError(
         "A child must inherit the parent mode or explicitly narrow it.",
       );
@@ -5850,8 +5968,8 @@ function createToolCatalog(
 
   async function enforcePeerReadOnlyCreateSettings(
     input: ResolvedCreateAgentToolArgs["parsedArgs"],
-    baseSettings: ReturnType<typeof resolveCreateToolProviderSettings>,
-  ): Promise<ReturnType<typeof resolveCreateToolProviderSettings>> {
+    baseSettings: Awaited<ReturnType<typeof resolveCreateToolProviderSettings>>,
+  ): Promise<Awaited<ReturnType<typeof resolveCreateToolProviderSettings>>> {
     if (
       isPeerExplicitModeDisallowed(baseSettings.mode) ||
       hasPeerDisallowedProviderOptions(baseSettings.providerOptions)
@@ -6010,7 +6128,7 @@ function createToolCatalog(
       const parsedArgs = normalizeTopLevelCreateAgentArgs(
         parseToolArguments(legacyTopLevelCreateAgentArgsSchema, args),
       );
-      resolveCreateToolProviderSettings(parsedArgs);
+      await resolveCreateToolProviderSettings(parsedArgs);
       if (parsedArgs.relationship?.kind === "subagent") {
         throw new PaseoToolInputError(
           "relationship subagent requires an agent-scoped tool session",
@@ -6031,7 +6149,7 @@ function createToolCatalog(
       };
     }
     const parsedArgs = parseToolArguments(canonicalTopLevelCreateAgentArgsSchema, args);
-    resolveCreateToolProviderSettings(parsedArgs);
+    await resolveCreateToolProviderSettings(parsedArgs);
     const { cwd, workspaceId } = await resolveCanonicalCreateAgentWorkspace(
       parsedArgs.workspaceId,
       { prompt: parsedArgs.initialPrompt },

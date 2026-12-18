@@ -443,7 +443,7 @@ const CLAUDE_CAPABILITIES: AgentCapabilityFlags = {
   supportsRewindBoth: true,
 };
 
-const DEFAULT_MODES: AgentMode[] = [
+export const DEFAULT_MODES: AgentMode[] = [
   {
     id: "plan",
     label: "Plan Mode",
@@ -468,6 +468,7 @@ const DEFAULT_MODES: AgentMode[] = [
     id: "bypassPermissions",
     label: "Bypass",
     description: "Skip all permission prompts (use with caution)",
+    isUnattended: true,
   },
 ];
 
