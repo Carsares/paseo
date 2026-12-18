@@ -42,6 +42,8 @@ export interface ProviderRegistration {
   icon?: string;
   /** http(s) page that helps users set up and troubleshoot the provider. Paseo opens it. */
   docsUrl?: string;
+  /** Sessions run on a remote service and never execute commands or edit files on this machine. */
+  remoteCli?: boolean;
   /** How users install the provider's CLI and which version they run. Every member is optional. */
   installation?: ProviderInstallation;
   connect(request: ProviderConnectRequest): Promise<ProviderConnection>;

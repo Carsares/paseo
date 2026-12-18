@@ -446,6 +446,27 @@ describe("ProviderSnapshotManager public surface", () => {
     }
   });
 
+  test("identifies only plugin providers that declare remoteCli", () => {
+    const connect = async () => {
+      throw new Error("not opened by this test");
+    };
+    const manager = new ProviderSnapshotManager({ logger: createTestLogger() });
+
+    try {
+      manager.replacePluginProviders([
+        { id: "remote-provider", label: "Remote", remoteCli: true, connect },
+        { id: "local-provider", label: "Local", connect },
+      ]);
+
+      expect(manager.isRemoteCliProvider("remote-provider")).toBe(true);
+      expect(manager.isRemoteCliProvider("local-provider")).toBe(false);
+      expect(manager.isRemoteCliProvider("claude")).toBe(false);
+      expect(manager.isRemoteCliProvider("unknown-provider")).toBe(false);
+    } finally {
+      manager.destroy();
+    }
+  });
+
   test("validates catalog choices while leaving provider options opaque", async () => {
     const manager = new ProviderSnapshotManager({
       logger: createTestLogger(),

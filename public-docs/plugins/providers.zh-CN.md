@@ -472,6 +472,10 @@ Paseo 把版本当作文本。它按原样显示 `version` 和 `versions`，从�
 
 Paseo 在设置打开时调用 `inspect`，并把结果保留 30 秒。只要 `inspect` 报告的版本不变，它就把 `checkForUpdates` 的 `current` 或 `available` 结果保留一小时，所以在 Paseo 之外更新的 CLI 会在 `inspect` 的结果过期后重新检查。`inspect` 必须在 20 秒内回答，`checkForUpdates` 必须在 25 秒内回答。当 Paseo 停止等待或 daemon 停止时，`signal` 会中止。每个字段见 [`installation` 参考](/docs/plugins/reference#provider-installation)。
 
+## 标记远程 Provider {#mark-a-remote-provider}
+
+当该 Provider 的所有会话都在远程服务上运行，不会在用户机器上执行命令或编辑文件时，设置 `remoteCli: true`。父 Agent 用该 Provider 创建子 Agent 时，Paseo 不会把父会话的本地权限模式映射过去；但显式的不受限模式或选项（例如 `full-access`）仍会被拒绝。会在本地运行代码的 Provider 不要设置该字段。
+
 ## 帮助用户解决问题 {#help-users-fix-problems}
 
 用户得到错误结果时，会先打开 Provider 的设置，然后才去寻求帮助。请在这个页面提供他们需要的内容：声明 `docsUrl`，并从 `status` 返回能解释错误结果的事实。

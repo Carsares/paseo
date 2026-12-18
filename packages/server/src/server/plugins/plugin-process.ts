@@ -305,6 +305,7 @@ export function createPluginWorker(options: {
       description: provider.description,
       iconPath: provider.icon,
       docsUrl: provider.docsUrl,
+      remoteCli: provider.remoteCli,
       requiresConfiguration: provider.requiresConfiguration,
       hasCatalogCacheKey: provider.getCatalogCacheKey !== undefined,
       hasStatus: provider.status !== undefined,

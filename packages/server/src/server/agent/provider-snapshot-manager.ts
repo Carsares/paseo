@@ -681,6 +681,10 @@ export class ProviderSnapshotManager {
     return this.pluginProviders.definitions()[provider]?.requiresConfiguration === true;
   }
 
+  isRemoteCliProvider(provider: AgentProvider): boolean {
+    return this.generation.definitions[provider]?.remoteCli === true;
+  }
+
   getProviderLabel(provider: AgentProvider): string {
     return this.generation.definitions[provider]?.label ?? provider;
   }
@@ -997,7 +1001,7 @@ export class ProviderSnapshotManager {
       wait: true,
     });
     const definition = this.requireProvider(input.provider);
-    const parent = input.parent ? this.resolveParent(input.parent) : null;
+    const parent = input.parent && !definition.remoteCli ? this.resolveParent(input.parent) : null;
     return definition.resolveCreateConfig({
       provider: input.provider,
       requestedMode: input.requestedMode,

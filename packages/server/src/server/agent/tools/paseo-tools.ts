@@ -883,6 +883,23 @@ const INTERACTIVE_CHILD_MODES = new Set(["default", "always-ask", "auto", "build
 const EDIT_APPROVAL_CHILD_MODES = new Set(["acceptEdits", "accept-edits"]);
 const UNRESTRICTED_CHILD_MODES = new Set(["full-access", "bypassPermissions"]);
 
+function resolveRemoteCliOptions(
+  requestedMode: string | undefined,
+  requestedOptions: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (requestedMode && UNRESTRICTED_CHILD_MODES.has(requestedMode)) {
+    throw new PaseoToolInputError(
+      `A child cannot widen the parent permission: mode ${requestedMode}.`,
+    );
+  }
+  for (const [key, value] of Object.entries(requestedOptions ?? {})) {
+    if (isUnrestrictedChildOption(key, value)) {
+      throw new PaseoToolInputError(`A child cannot widen the parent permission: ${key}.`);
+    }
+  }
+  return requestedOptions;
+}
+
 function childModePermissionRank(mode: string | undefined): number | undefined {
   if (!mode) return undefined;
   if (READ_ONLY_CHILD_MODES.has(mode)) return 0;
@@ -5757,7 +5774,8 @@ function createToolCatalog(
       !profile ||
       explicitMode !== undefined ||
       providerId === caller.provider ||
-      !mode
+      !mode ||
+      providerSnapshotManager.isRemoteCliProvider(providerId)
     ) {
       return { mode, requestedOptions };
     }
@@ -5833,6 +5851,9 @@ function createToolCatalog(
     requestedMode: string | undefined,
     requestedOptions: Record<string, unknown> | undefined,
   ): Record<string, unknown> | undefined {
+    if (providerSnapshotManager.isRemoteCliProvider(provider)) {
+      return resolveRemoteCliOptions(requestedMode, requestedOptions);
+    }
     const parentMode = resolveInheritedHierarchyMode(
       caller.currentModeId ?? caller.config.modeId,
       caller.labels,

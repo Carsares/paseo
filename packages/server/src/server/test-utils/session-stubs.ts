@@ -179,6 +179,7 @@ export interface ProviderSnapshotManagerSpies {
     typeof vi.fn<ProviderSnapshotManager["listRegisteredProviderIds"]>
   >;
   hasProvider: ReturnType<typeof vi.fn<ProviderSnapshotManager["hasProvider"]>>;
+  isRemoteCliProvider: ReturnType<typeof vi.fn<ProviderSnapshotManager["isRemoteCliProvider"]>>;
   getProviderLabel: ReturnType<typeof vi.fn<ProviderSnapshotManager["getProviderLabel"]>>;
   getAgentManagerProviderState: ReturnType<
     typeof vi.fn<ProviderSnapshotManager["getAgentManagerProviderState"]>
@@ -218,6 +219,7 @@ export function createProviderSnapshotManagerStub(): {
     () => [],
   );
   const hasProvider = vi.fn<ProviderSnapshotManager["hasProvider"]>(() => false);
+  const isRemoteCliProvider = vi.fn<ProviderSnapshotManager["isRemoteCliProvider"]>(() => false);
   const getProviderLabel = vi.fn<ProviderSnapshotManager["getProviderLabel"]>((provider) => {
     try {
       return getAgentProviderDefinition(provider).label;
@@ -272,6 +274,7 @@ export function createProviderSnapshotManagerStub(): {
     warmUpSnapshotForCwd,
     listRegisteredProviderIds,
     hasProvider,
+    isRemoteCliProvider,
     getProviderLabel,
     getAgentManagerProviderState,
     listProviders,
@@ -298,6 +301,7 @@ export function createProviderSnapshotManagerStub(): {
     warmUpSnapshotForCwd,
     listRegisteredProviderIds,
     hasProvider,
+    isRemoteCliProvider,
     getProviderLabel,
     getAgentManagerProviderState,
     listProviders,

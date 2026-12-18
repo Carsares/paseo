@@ -448,6 +448,7 @@ describe("PluginService", () => {
         `export default function contribute(server) {
       server.registerProvider({ id: "plugin-agent", label: "Plugin agent", command: ["agent"],
         docsUrl: "https://example.com/docs",
+        remoteCli: true,
         installation: {
           installUrl: "https://example.com/install",
           updateUrl: "https://example.com/update",
@@ -488,6 +489,7 @@ describe("PluginService", () => {
         if (runtime === "subprocess") await service.installDirectory({ path: directory });
         const [registration] = service.getProviderRegistrations();
         expect(registration!.docsUrl).toBe("https://example.com/docs");
+        expect(registration!.remoteCli).toBe(true);
         const installation = registration!.installation!;
         expect(installation).toMatchObject({
           installUrl: "https://example.com/install",

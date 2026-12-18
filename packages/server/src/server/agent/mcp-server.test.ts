@@ -46,7 +46,8 @@ import {
   type AgentStreamEvent,
   type ProviderSnapshotEntry,
 } from "./agent-sdk-types.js";
-import type { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
+import { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
+import { PersistedConfigSchema } from "../persisted-config.js";
 import { createProviderSnapshotManagerStub } from "../test-utils/session-stubs.js";
 import {
   AgentListItemPayloadSchema,
@@ -761,6 +762,10 @@ class BoundaryAgentStorageFake {
 }
 
 class BoundaryProviderSnapshotManagerFake {
+  public isRemoteCliProvider(): boolean {
+    return false;
+  }
+
   public listRegisteredProviderIds(): AgentProvider[] {
     return [];
   }
@@ -3670,6 +3675,246 @@ describe("create_agent MCP tool", () => {
       }),
     ).rejects.toThrow("Cannot map the parent's permission settings");
     expect(spies.agentManager.createAgent).toHaveBeenCalledTimes(1);
+  });
+
+  function permissionMappingManager(remoteProviders: string[]) {
+    const providerSnapshot = createOpenCodeManager({
+      customOpenCodeProvider: "loom-chat" as AgentProvider,
+    });
+    providerSnapshot.stub.isRemoteCliProvider.mockImplementation((provider) =>
+      remoteProviders.includes(provider),
+    );
+    return providerSnapshot.manager;
+  }
+
+  async function createPermissionMappingServer(
+    parentMode: string,
+    providerSnapshotManager: ProviderSnapshotManager,
+    profiles?: AgentProfile[],
+  ) {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    spies.agentManager.getAgent.mockReturnValue({
+      id: "parent-agent",
+      config: {},
+      cwd: existingCwd,
+      workspaceId: "wks_parent",
+      provider: "claude",
+      availableModes: CLAUDE_DEFAULT_MODES,
+      currentModeId: parentMode,
+    } as ManagedAgent);
+    spies.agentManager.createAgent.mockResolvedValue({
+      id: "child-agent",
+      cwd: existingCwd,
+      lifecycle: "idle",
+      currentModeId: "default",
+      availableModes: [],
+      config: { title: "Child" },
+    } as ManagedAgent);
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager,
+      daemonConfigStore: daemonConfigStoreStub(profiles),
+      callerAgentId: "parent-agent",
+      logger,
+    });
+    return { tool: registeredTool(server, "create_agent"), spies };
+  }
+
+  const REMOTE_CATALOG_MODES = {
+    empty: [],
+    nonempty: [
+      { id: "default", label: "Default" },
+      { id: "remote-auto", label: "Automatic", isUnattended: true },
+    ],
+  } satisfies Record<string, AgentMode[]>;
+
+  const chatProfileId = "agent_profile_mx4jdd3k_1e7fm5yx6q9";
+
+  function customChatConfig(provider: string, remoteCli?: boolean) {
+    return PersistedConfigSchema.parse({
+      agents: {
+        providers: {
+          [provider]: {
+            extends: "acp",
+            label: "Chat",
+            command: ["offline-chat"],
+            ...(remoteCli === undefined ? {} : { remoteCli }),
+          },
+        },
+      },
+      daemon: {
+        agentProfiles: [
+          { id: chatProfileId, name: "Chat", provider, model: "opus" },
+          { id: "unsafe", name: "Unsafe", provider, modeId: "full-access" },
+        ],
+      },
+    });
+  }
+
+  const remoteCatalogs = (["empty", "nonempty"] as const).flatMap((catalog) =>
+    ["loom-chat", "other-chat"].map((provider) => [catalog, provider] as const),
+  );
+  it.each(
+    CLAUDE_DEFAULT_MODES.flatMap((mode) =>
+      remoteCatalogs.map(([catalog, provider]) => [mode.id, catalog, provider] as const),
+    ),
+  )(
+    "creates a remote CLI profile from Claude %s with %s catalog for %s",
+    async (parentMode, catalog, provider) => {
+      const persisted = customChatConfig(provider, true);
+      const manager = new ProviderSnapshotManager({
+        logger,
+        providerOverrides: persisted.agents?.providers,
+      });
+      try {
+        expect(manager.isRemoteCliProvider(provider)).toBe(true);
+        vi.spyOn(manager, "getProvider").mockResolvedValue(
+          buildSnapshotEntry({
+            provider,
+            modes: REMOTE_CATALOG_MODES[catalog],
+          }),
+        );
+        const { tool, spies } = await createPermissionMappingServer(
+          parentMode,
+          manager,
+          persisted.daemon?.agentProfiles,
+        );
+        const request = {
+          ...subagentCurrentWorkspace(),
+          profileId: chatProfileId,
+          title: "Chat",
+          initialPrompt: "Discuss the task",
+        };
+        await tool.handler(request);
+        const [config] = spies.agentManager.createAgent.mock.calls[0];
+        expect(config).toMatchObject({ provider, model: "opus" });
+        expect(config.modeId).toBeUndefined();
+        expect(config.providerOptions ?? {}).toEqual({});
+        await expect(tool.handler({ ...request, profileId: "unsafe" })).rejects.toThrow(
+          "A child cannot widen the parent permission",
+        );
+        expect(spies.agentManager.createAgent).toHaveBeenCalledTimes(1);
+      } finally {
+        manager.destroy();
+      }
+    },
+  );
+
+  it.each([undefined, false])(
+    "rejects a forged remote CLI feature when the configured flag is %s",
+    async (remoteCli) => {
+      const persisted = customChatConfig("loom-chat", remoteCli);
+      const manager = new ProviderSnapshotManager({
+        logger,
+        providerOverrides: persisted.agents?.providers,
+      });
+      try {
+        expect(manager.isRemoteCliProvider("loom-chat")).toBe(false);
+        const { tool, spies } = await createPermissionMappingServer(
+          "plan",
+          manager,
+          persisted.daemon?.agentProfiles,
+        );
+        await expect(
+          tool.handler({
+            ...subagentCurrentWorkspace(),
+            title: "Unmarked chat",
+            profileId: chatProfileId,
+            settings: { features: { remoteCli: true } },
+            initialPrompt: "Discuss the task",
+          }),
+        ).rejects.toThrow("Cannot map the parent's permission settings");
+        expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
+      } finally {
+        manager.destroy();
+      }
+    },
+  );
+
+  it.each(CLAUDE_DEFAULT_MODES.map((mode) => mode.id))(
+    "creates a remote CLI child without local mode mapping from the Claude %s parent",
+    async (parentMode) => {
+      const { tool, spies } = await createPermissionMappingServer(
+        parentMode,
+        permissionMappingManager(["loom-chat"]),
+      );
+
+      await tool.handler({
+        ...subagentCurrentWorkspace(),
+        title: "Remote child",
+        provider: "loom-chat/default",
+        initialPrompt: "Discuss the task",
+      });
+      expect(spies.agentManager.createAgent).toHaveBeenCalledTimes(1);
+      const [config] = spies.agentManager.createAgent.mock.calls[0];
+      expect(config).toMatchObject({ provider: "loom-chat" });
+      expect(config.modeId).toBeUndefined();
+
+      await expect(
+        tool.handler({
+          ...subagentCurrentWorkspace(),
+          title: "Unsafe remote child",
+          provider: "loom-chat/default",
+          settings: { modeId: "bypassPermissions" },
+          initialPrompt: "Discuss the task",
+        }),
+      ).rejects.toThrow("A child cannot widen the parent permission");
+      await expect(
+        tool.handler({
+          ...subagentCurrentWorkspace(),
+          title: "Unsafe remote child",
+          provider: "loom-chat/default",
+          settings: { features: { sandbox_mode: "danger-full-access" } },
+          initialPrompt: "Discuss the task",
+        }),
+      ).rejects.toThrow("A child cannot widen the parent permission");
+      expect(spies.agentManager.createAgent).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(CLAUDE_DEFAULT_MODES.map((mode) => [mode.id, mode.isUnattended === true] as const))(
+    "keeps the local permission mapping for a Codex child of the Claude %s parent",
+    async (parentMode, parentUnattended) => {
+      const { tool, spies } = await createPermissionMappingServer(
+        parentMode,
+        permissionMappingManager(["loom-chat"]),
+      );
+      const request = {
+        ...subagentCurrentWorkspace(),
+        title: "Local child",
+        provider: "codex/gpt-5.4",
+        settings: { modeId: "full-access" },
+        initialPrompt: "Do work",
+      };
+
+      if (parentUnattended) {
+        await tool.handler(request);
+        expect(spies.agentManager.createAgent).toHaveBeenCalledTimes(1);
+      } else {
+        await expect(tool.handler(request)).rejects.toThrow(
+          "Cannot map the parent's permission settings",
+        );
+        expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("rejects a cross-provider child that is not marked as a remote CLI", async () => {
+    const { tool, spies } = await createPermissionMappingServer(
+      "default",
+      permissionMappingManager([]),
+    );
+
+    await expect(
+      tool.handler({
+        ...subagentCurrentWorkspace(),
+        title: "Unmarked child",
+        provider: "loom-chat/default",
+        initialPrompt: "Discuss the task",
+      }),
+    ).rejects.toThrow("Cannot map the parent's permission settings");
+    expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
   });
 
   it("keeps an explicit cross-provider child mode within a restricted Claude parent", async () => {

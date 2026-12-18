@@ -1071,6 +1071,7 @@ function createPluginProviderDefinition(
     description: registration.description ?? `Plugin provider ${registration.label}`,
     iconSvg: registration.icon,
     docsUrl: registration.docsUrl,
+    remoteCli: registration.remoteCli,
     requiresConfiguration: registration.requiresConfiguration,
     defaultModeId: null,
     modes: [],

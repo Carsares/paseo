@@ -824,6 +824,7 @@ export class PluginService {
           label: provider.label,
           description: provider.description,
           docsUrl: provider.docsUrl,
+          remoteCli: provider.remoteCli,
           command: provider.command,
           requiresConfiguration: provider.requiresConfiguration,
           status: provider.hasStatus

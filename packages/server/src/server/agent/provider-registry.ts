@@ -324,6 +324,7 @@ function createDerivedDefinition(
     id: providerId,
     label: override.label,
     description: override.description ?? baseDefinition.description,
+    remoteCli: override.remoteCli,
   };
 }
 

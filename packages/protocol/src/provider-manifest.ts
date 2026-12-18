@@ -27,6 +27,8 @@ export interface AgentProviderDefinition {
   description: string;
   /** The page that helps users set up and troubleshoot this provider. */
   docsUrl?: string;
+  /** Sessions run on a remote service, so local execution permission modes do not apply. */
+  remoteCli?: boolean;
   enabledByDefault?: boolean;
   defaultModeId: string | null;
   modes: AgentProviderModeDefinition[];

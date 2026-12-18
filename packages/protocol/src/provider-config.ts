@@ -70,6 +70,9 @@ export const ProviderOverrideSchema = z.object({
   paseoTools: ProviderPaseoToolsPolicySchema.optional(),
   enabled: z.boolean().optional(),
   order: z.number().optional(),
+  // Trusted config declares that sessions run on a remote service and never execute commands
+  // or edit files on this machine. Only an explicit `true` on a custom provider takes effect.
+  remoteCli: z.boolean().optional(),
 });
 
 const BUILTIN_PROVIDER_IDS = ["claude", "codex", "copilot", "opencode", "pi", "omp"] as const;

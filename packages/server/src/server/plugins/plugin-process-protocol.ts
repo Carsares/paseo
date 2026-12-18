@@ -100,6 +100,7 @@ export interface PluginProviderMetadata {
   description?: string;
   iconPath?: string;
   docsUrl?: string;
+  remoteCli?: boolean;
 }
 
 export interface PluginProviderInstallationMetadata {
@@ -260,6 +261,7 @@ const providerMetadataSchema = z
     description: z.string().optional(),
     iconPath: z.string().optional(),
     docsUrl: z.string().optional(),
+    remoteCli: z.boolean().optional(),
     requiresConfiguration: z.boolean().optional(),
     hasCatalogCacheKey: z.boolean().optional(),
     hasStatus: z.boolean().optional(),

@@ -569,6 +569,14 @@ version, so a CLI updated outside Paseo is checked again once the inspection exp
 `signal` aborts when Paseo stops waiting or the daemon stops.
 See the [`installation` reference](/docs/plugins/reference#provider-installation) for every field.
 
+## Mark a remote provider
+
+Set `remoteCli: true` when every session runs on a remote service and never executes commands or
+edits files on the user's machine. When a parent agent creates a child agent with this provider,
+Paseo does not map the parent's local permission mode onto it. An explicit unrestricted mode or
+option, such as `full-access`, is still rejected. Leave the field unset for any provider that runs
+code locally.
+
 ## Help users fix problems
 
 A user who gets a wrong result opens the provider's settings before they ask for help. Give that
