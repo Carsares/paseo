@@ -3339,7 +3339,7 @@ function makeViewportReadEntries() {
   return { tail, bottomVisibleItem, offscreenEntry, visibleEntry, entries };
 }
 
-it("engages entry viewport auto-read on transcript click after 700ms dwell, cancels on blur, never swallows on mount or rail exposure, and leaves off-screen entries unread", async () => {
+it("marks the latest entry on page entry, then keeps viewport auto-read scoped to engaged rows", async () => {
   expect(TOPIC_VIEWPORT_AUTO_READ_MS).toBe(700);
   const { tail, bottomVisibleItem, offscreenEntry, visibleEntry, entries } =
     makeViewportReadEntries();
@@ -3378,7 +3378,7 @@ it("engages entry viewport auto-read on transcript click after 700ms dwell, canc
   const scroller = host.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
   expect(scroller.scrollHeight).toBeGreaterThan(scroller.clientHeight + 200);
 
-  // 1. Initial mount + middle rail exposure alone must NOT mark read after > 700ms.
+  // 1. Entering the focused message page marks only the latest entry, even without interaction.
   await openReportsDrawer();
   await expect
     .element(page.getByTestId(`subagent-report-unread-dot-${visibleEntry.entryId}`))
@@ -3386,8 +3386,17 @@ it("engages entry viewport auto-read on transcript click after 700ms dwell, canc
   await expect
     .element(page.getByTestId(`subagent-report-unread-dot-${offscreenEntry.entryId}`))
     .toBeVisible();
-  await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 250));
-  expect(mark).not.toHaveBeenCalled();
+  await expect
+    .poll(() => mark.mock.calls.map(([req]) => req.entryId), {
+      timeout: TOPIC_VIEWPORT_AUTO_READ_MS + 1000,
+    })
+    .toEqual([visibleEntry.entryId]);
+  await expect
+    .element(page.getByTestId(`subagent-report-unread-dot-${visibleEntry.entryId}`))
+    .not.toBeInTheDocument();
+  await expect
+    .element(page.getByTestId(`subagent-report-unread-dot-${offscreenEntry.entryId}`))
+    .toBeVisible();
 
   // 2. Click transcript body to engage, then blur before 700ms dwell finishes -> timer cancels cleanly.
   const bottomRow = host.querySelector<HTMLElement>(
@@ -3399,13 +3408,13 @@ it("engages entry viewport auto-read on transcript click after 700ms dwell, canc
   hasFocusSpy!.mockReturnValue(false);
   window.dispatchEvent(new Event("blur"));
   await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 250));
-  expect(mark).not.toHaveBeenCalled();
+  expect(mark).toHaveBeenCalledTimes(1);
 
-  // 3. Refocus window without interaction -> stays disarmed and does NOT auto-mark.
+  // 3. Refocus window without interaction -> does not issue another mark.
   hasFocusSpy!.mockReturnValue(true);
   window.dispatchEvent(new Event("focus"));
   await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 250));
-  expect(mark).not.toHaveBeenCalled();
+  expect(mark).toHaveBeenCalledTimes(1);
 
   // 4. Click transcript body while focused -> marks ONLY the visible bottom entry read after 700ms;
   //    off-screen top entry remains unread.
@@ -3474,7 +3483,7 @@ it("disarms transcript dwell on loaded message and pending topic jumps", async (
     .toBeNull();
   await expect.poll(() => scroller.scrollTop).toBeGreaterThan(scroller.clientHeight);
   await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 200));
-  expect(mark).not.toHaveBeenCalled();
+  expect(mark).toHaveBeenCalledTimes(1);
 });
 
 it(
@@ -3492,6 +3501,13 @@ it(
       seq: bottomVisibleItem.timelineCursor!.seq,
       topicKey: `msg:${tail.at(-2)!.id}`,
     };
+    const latestEntry = {
+      entryId: "main-output:message:latest-unread-finding",
+      kind: "finding" as const,
+      preview: "Latest unread finding",
+      timestampMs: Date.parse(timestamp) + 3,
+    };
+    const entries = [visibleEntry, latestEntry];
     const initialSnapshot: WorkspaceTopicReadSnapshot = {
       workspaceId,
       mainAgentId: agentId,
@@ -3500,11 +3516,16 @@ it(
       watermarkSeq: 0,
       watermarkTimestampMs: 0,
       topics: [],
-      summary: { epoch, entries: [visibleEntry], unreadEntryIds: [visibleEntry.entryId] },
+      summary: { epoch, entries, unreadEntryIds: entries.map((entry) => entry.entryId) },
     };
     await setupHarness({
       initialTail: tail,
       topicReadSnapshot: initialSnapshot,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    queryClient.setQueryData(workspaceTopicReadQueryKey(serverId, workspaceId, agentId), {
+      ...initialSnapshot,
+      summary: { epoch, entries, unreadEntryIds: [visibleEntry.entryId] },
     });
 
     const first =
@@ -3524,7 +3545,7 @@ it(
         snapshot: {
           ...initialSnapshot,
           revision: 3,
-          summary: { epoch, entries: [visibleEntry], unreadEntryIds: [] },
+          summary: { epoch, entries, unreadEntryIds: [] },
         },
         applied: true,
         error: null,

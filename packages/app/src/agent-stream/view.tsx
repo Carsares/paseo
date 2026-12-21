@@ -3594,6 +3594,7 @@ function useTopicViewportAutoReadTimers(input: {
 interface EntryAutoReadAttemptState {
   epoch: string | null;
   revision: number | null;
+  autoOnEntry: boolean;
   status: "in_flight" | "retry_wait" | "retry_paused" | "exhausted" | "succeeded";
   failureCount: number;
   retryTimerId: ReturnType<typeof setTimeout> | null;
@@ -3622,7 +3623,11 @@ function reconcileEntryAutoReadAttempts(input: {
     ) {
       clearAttemptRetryTimer(state);
       attempts.delete(entryId);
-    } else if (!activeByEntryId.has(entryId) && state.status === "retry_wait") {
+    } else if (
+      !state.autoOnEntry &&
+      !activeByEntryId.has(entryId) &&
+      state.status === "retry_wait"
+    ) {
       clearAttemptRetryTimer(state);
       state.status = "retry_paused";
     }
@@ -3632,10 +3637,12 @@ function reconcileEntryAutoReadAttempts(input: {
 function pauseEntryAutoReadTimers(
   timers: Map<string, { epoch: string | null; timerId: ReturnType<typeof setTimeout> }>,
   attempts: Map<string, EntryAutoReadAttemptState>,
+  preserveAutoOnEntry = false,
 ): void {
   for (const entry of timers.values()) clearTimeout(entry.timerId);
   timers.clear();
   for (const state of attempts.values()) {
+    if (preserveAutoOnEntry && state.autoOnEntry) continue;
     clearAttemptRetryTimer(state);
     if (state.status === "retry_wait") {
       state.status = "retry_paused";
@@ -3711,9 +3718,9 @@ function useTopicEntryViewportAutoReadTimers(input: {
         }
         if (
           !canAdvanceRef.current ||
-          !userScrollEngagedRef.current ||
           !getIsAppActivelyFocused() ||
-          !visibleUnreadEntryIdsRef.current.has(entryId)
+          (!state.autoOnEntry &&
+            (!userScrollEngagedRef.current || !visibleUnreadEntryIdsRef.current.has(entryId)))
         ) {
           state.status = "retry_paused";
           return;
@@ -3733,7 +3740,7 @@ function useTopicEntryViewportAutoReadTimers(input: {
           setRetryScheduleTick((value) => value + 1);
           return;
         }
-        dispatchEntryRead(entryId, state.epoch);
+        dispatchEntryRead(entryId, state.epoch, state.autoOnEntry);
       }, ENTRY_VIEWPORT_AUTO_READ_RETRY_BACKOFF_MS);
     },
   );
@@ -3788,9 +3795,9 @@ function useTopicEntryViewportAutoReadTimers(input: {
       if (
         currentSummary &&
         canAdvanceRef.current &&
-        userScrollEngagedRef.current &&
         getIsAppActivelyFocused() &&
-        visibleUnreadEntryIdsRef.current.has(entryId)
+        (attemptState.autoOnEntry ||
+          (userScrollEngagedRef.current && visibleUnreadEntryIdsRef.current.has(entryId)))
       ) {
         scheduleRetryTimer(entryId, attemptState, requestScopeVersion);
       } else {
@@ -3799,65 +3806,68 @@ function useTopicEntryViewportAutoReadTimers(input: {
     },
   );
 
-  const dispatchEntryRead = useStableEvent((entryId: string, expectedEpoch: string | null) => {
-    const runningDwell = timersRef.current.get(entryId);
-    if (runningDwell) {
-      clearTimeout(runningDwell.timerId);
-      timersRef.current.delete(entryId);
-    }
-    const liveSummary = latestSummaryRef.current;
-    const liveRevision = latestSnapshotRevisionRef.current;
-    if (
-      !liveSummary ||
-      liveSummary.epoch !== expectedEpoch ||
-      !liveSummary.unreadEntryIds.includes(entryId)
-    ) {
-      return;
-    }
-    const existing = attemptStateRef.current.get(entryId);
-    const sameSnapshot = existing?.epoch === expectedEpoch && existing.revision === liveRevision;
-    if (
-      sameSnapshot &&
-      (existing.status === "in_flight" ||
-        existing.status === "exhausted" ||
-        existing.status === "succeeded")
-    )
-      return;
-    if (existing) clearAttemptRetryTimer(existing);
-    const attemptState: EntryAutoReadAttemptState = {
-      epoch: expectedEpoch,
-      revision: liveRevision,
-      status: "in_flight",
-      failureCount: sameSnapshot ? existing.failureCount : 0,
-      retryTimerId: null,
-    };
-    const requestScopeVersion = scopeVersionRef.current;
-    attemptStateRef.current.set(entryId, attemptState);
-    void (async () => {
-      let applied = false;
-      try {
-        applied =
-          (await markWorkspaceTopicReadEntryOnHost({
-            queryClient,
-            serverId,
-            workspaceId,
-            mainAgentId: agentId,
-            entryId,
-            epoch: expectedEpoch,
-          })) === true;
-      } catch {
-        applied = false;
+  const dispatchEntryRead = useStableEvent(
+    (entryId: string, expectedEpoch: string | null, autoOnEntry: boolean = false): void => {
+      const runningDwell = timersRef.current.get(entryId);
+      if (runningDwell) {
+        clearTimeout(runningDwell.timerId);
+        timersRef.current.delete(entryId);
       }
-      settleEntryReadAttempt({
-        entryId,
-        expectedEpoch,
-        startedRevision: liveRevision,
-        requestScopeVersion,
-        attemptState,
-        applied,
-      });
-    })();
-  });
+      const liveSummary = latestSummaryRef.current;
+      const liveRevision = latestSnapshotRevisionRef.current;
+      if (
+        !liveSummary ||
+        liveSummary.epoch !== expectedEpoch ||
+        !liveSummary.unreadEntryIds.includes(entryId)
+      ) {
+        return;
+      }
+      const existing = attemptStateRef.current.get(entryId);
+      const sameSnapshot = existing?.epoch === expectedEpoch && existing.revision === liveRevision;
+      if (
+        sameSnapshot &&
+        (existing.status === "in_flight" ||
+          existing.status === "exhausted" ||
+          existing.status === "succeeded")
+      )
+        return;
+      if (existing) clearAttemptRetryTimer(existing);
+      const attemptState: EntryAutoReadAttemptState = {
+        epoch: expectedEpoch,
+        revision: liveRevision,
+        autoOnEntry,
+        status: "in_flight",
+        failureCount: sameSnapshot ? existing.failureCount : 0,
+        retryTimerId: null,
+      };
+      const requestScopeVersion = scopeVersionRef.current;
+      attemptStateRef.current.set(entryId, attemptState);
+      void (async () => {
+        let applied = false;
+        try {
+          applied =
+            (await markWorkspaceTopicReadEntryOnHost({
+              queryClient,
+              serverId,
+              workspaceId,
+              mainAgentId: agentId,
+              entryId,
+              epoch: expectedEpoch,
+            })) === true;
+        } catch {
+          applied = false;
+        }
+        settleEntryReadAttempt({
+          entryId,
+          expectedEpoch,
+          startedRevision: liveRevision,
+          requestScopeVersion,
+          attemptState,
+          applied,
+        });
+      })();
+    },
+  );
 
   useEffect(() => {
     const timers = timersRef.current;
@@ -3897,7 +3907,7 @@ function useTopicEntryViewportAutoReadTimers(input: {
       !summary ||
       activeByEntryId.size === 0
     ) {
-      pauseEntryAutoReadTimers(timers, attempts);
+      pauseEntryAutoReadTimers(timers, attempts, true);
       return;
     }
 
@@ -3944,6 +3954,110 @@ function useTopicEntryViewportAutoReadTimers(input: {
   ]);
 
   return { dispatchEntryRead };
+}
+
+function selectLatestTopicReadEntry(
+  summary: WorkspaceTopicReadSummary,
+): WorkspaceTopicReadOutput | undefined {
+  return summary.entries.reduce<WorkspaceTopicReadOutput | undefined>((latest, entry) => {
+    if (entry.kind === "confirmation" && entry.resolved === true) return latest;
+    if (
+      !latest ||
+      entry.timestampMs > latest.timestampMs ||
+      (entry.timestampMs === latest.timestampMs && (entry.seq ?? -1) > (latest.seq ?? -1))
+    ) {
+      return entry;
+    }
+    return latest;
+  }, undefined);
+}
+
+function isTopicReadEntryActivationEligible(input: {
+  activeEntriesMode: boolean;
+  isActive: boolean;
+  isPaneFocused: boolean;
+  isAppActivelyFocused: boolean;
+  isInitialHistoryLoading: boolean;
+  isAuthoritativeHistoryReady: boolean;
+  isTimelineDetached: boolean;
+}): boolean {
+  return (
+    input.activeEntriesMode &&
+    input.isActive &&
+    input.isPaneFocused &&
+    input.isAppActivelyFocused &&
+    !input.isInitialHistoryLoading &&
+    input.isAuthoritativeHistoryReady &&
+    !input.isTimelineDetached
+  );
+}
+
+function handleTopicReadEntryActivation(input: {
+  activeEntriesMode: boolean;
+  isActive: boolean;
+  isPaneFocused: boolean;
+  isAppActivelyFocused: boolean;
+  isInitialHistoryLoading: boolean;
+  isAuthoritativeHistoryReady: boolean;
+  isTimelineDetached: boolean;
+  pendingTopicMessageJump: ReturnType<typeof usePendingTopicMessageJump>;
+  summary: WorkspaceTopicReadSummary | null;
+  activationRef: RefObject<{ eligible: boolean; pending: boolean; skipped: boolean }>;
+  dispatchEntryRead: (entryId: string, expectedEpoch: string | null, autoOnEntry?: boolean) => void;
+}): void {
+  const {
+    activeEntriesMode,
+    isActive,
+    isPaneFocused,
+    isAppActivelyFocused,
+    isInitialHistoryLoading,
+    isAuthoritativeHistoryReady,
+    isTimelineDetached,
+    pendingTopicMessageJump,
+    summary,
+    activationRef,
+    dispatchEntryRead,
+  } = input;
+  const activation = activationRef.current;
+  const eligible = isTopicReadEntryActivationEligible({
+    activeEntriesMode,
+    isActive,
+    isPaneFocused,
+    isAppActivelyFocused,
+    isInitialHistoryLoading,
+    isAuthoritativeHistoryReady,
+    isTimelineDetached,
+  });
+  if (pendingTopicMessageJump) {
+    activation.eligible = false;
+    activation.pending = false;
+    activation.skipped = true;
+    return;
+  }
+  if (!eligible) {
+    if (!isActive || !isPaneFocused) activation.skipped = false;
+    const preserveFocusedEntry =
+      isActive &&
+      isPaneFocused &&
+      !isTimelineDetached &&
+      !isAppActivelyFocused &&
+      activation.eligible;
+    if (!preserveFocusedEntry) {
+      activation.eligible = false;
+    }
+    activation.pending = false;
+    return;
+  }
+  if (activation.skipped) return;
+  if (!activation.eligible) {
+    activation.eligible = true;
+    activation.pending = true;
+  }
+  if (!activation.pending || !summary) return;
+  const latestEntry = selectLatestTopicReadEntry(summary);
+  activation.pending = false;
+  if (!latestEntry || !summary.unreadEntryIds.includes(latestEntry.entryId)) return;
+  dispatchEntryRead(latestEntry.entryId, summary.epoch, true);
 }
 
 function resolveMainViewportReadModes(input: {
@@ -4342,6 +4456,44 @@ function useEntryTimelineViewportAutoRead(input: {
     snapshotRevision,
     visibleUnreadEntries,
   });
+
+  const pendingTopicMessageJump = usePendingTopicMessageJump(serverId, agentId, "timeline");
+  const entryReadActivationRef = useRef<{
+    eligible: boolean;
+    pending: boolean;
+    skipped: boolean;
+  }>({ eligible: false, pending: false, skipped: false });
+
+  useLayoutEffect(() => {
+    entryReadActivationRef.current = { eligible: false, pending: false, skipped: false };
+  }, [agentId, serverId, workspaceId]);
+
+  useEffect(() => {
+    handleTopicReadEntryActivation({
+      activeEntriesMode,
+      isActive,
+      isPaneFocused,
+      isAppActivelyFocused,
+      isInitialHistoryLoading,
+      isAuthoritativeHistoryReady,
+      isTimelineDetached,
+      pendingTopicMessageJump,
+      summary: activeTopicReadSummary,
+      activationRef: entryReadActivationRef,
+      dispatchEntryRead,
+    });
+  }, [
+    activeEntriesMode,
+    activeTopicReadSummary,
+    dispatchEntryRead,
+    isActive,
+    isAppActivelyFocused,
+    isAuthoritativeHistoryReady,
+    isInitialHistoryLoading,
+    isPaneFocused,
+    isTimelineDetached,
+    pendingTopicMessageJump,
+  ]);
 
   const completeSubmit = useStableEvent(
     (generation: number, submittedRows: ReadonlySet<string>) => {

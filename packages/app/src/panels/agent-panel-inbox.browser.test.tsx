@@ -8277,7 +8277,7 @@ it.each([
         await expect.poll(() => send.mock.calls.length).toBe(1);
         await expect
           .poll(() => markEntry.mock.calls.map(([req]) => req.entryId), { timeout: 500 })
-          .toEqual([topOffscreenEntry.entryId]);
+          .toEqual([bottomInitialEntry.entryId, topOffscreenEntry.entryId]);
         await expect
           .poll(() => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop)
           .toBeLessThan(2);
@@ -8293,7 +8293,7 @@ it.each([
         await page.getByRole("button", { name: "Queue message", exact: true }).click();
         await expect
           .poll(() => markEntry.mock.calls.map(([req]) => req.entryId), { timeout: 500 })
-          .toEqual([topOffscreenEntry.entryId, bottomInitialEntry.entryId]);
+          .toEqual([bottomInitialEntry.entryId, topOffscreenEntry.entryId]);
         expect(send).toHaveBeenCalledTimes(1);
         expect(markAll).not.toHaveBeenCalled();
         return;
@@ -8335,7 +8335,10 @@ it.each([
             scenario === "scroll to bottom" ? 150 : TOPIC_VIEWPORT_AUTO_READ_MS + 200,
           ),
         );
-        expect(markEntry).not.toHaveBeenCalled();
+        expect(markEntry.mock.calls.map(([req]) => req.entryId)).toEqual([
+          bottomInitialEntry.entryId,
+        ]);
+        expect(currentUnreadIds).toEqual([topOffscreenEntry.entryId]);
         expect(markAll).not.toHaveBeenCalled();
         return;
       }
@@ -8346,12 +8349,16 @@ it.each([
         expect(document.activeElement).toBe(input.element());
       });
       await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 300));
-      expect(markEntry).not.toHaveBeenCalled();
+      expect(markEntry.mock.calls.map(([req]) => req.entryId)).toEqual([
+        bottomInitialEntry.entryId,
+      ]);
 
       await userEvent.click(page.getByTestId("message-input-attach-button"));
       await userEvent.keyboard("{Escape}");
       await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 200));
-      expect(markEntry).not.toHaveBeenCalled();
+      expect(markEntry.mock.calls.map(([req]) => req.entryId)).toEqual([
+        bottomInitialEntry.entryId,
+      ]);
 
       // Refocusing the window alone must leave viewing disarmed.
       hasFocusSpy.mockReturnValue(false);
@@ -8363,7 +8370,9 @@ it.each([
         window.dispatchEvent(new Event("focus"));
       });
       await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 300));
-      expect(markEntry).not.toHaveBeenCalled();
+      expect(markEntry.mock.calls.map(([req]) => req.entryId)).toEqual([
+        bottomInitialEntry.entryId,
+      ]);
 
       // A direct click in the editor is sufficient even before typing.
       await userEvent.click(input);
