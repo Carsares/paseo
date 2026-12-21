@@ -284,6 +284,20 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     },
     [scrollIntentListeners],
   );
+  const [viewportInteractionListeners] = useState(() => new Set<() => void>());
+  const subscribeToViewportInteraction = useCallback(
+    (listener: () => void) => {
+      viewportInteractionListeners.add(listener);
+      return () => {
+        viewportInteractionListeners.delete(listener);
+      };
+    },
+    [viewportInteractionListeners],
+  );
+  const handleViewportInteractionCapture = useCallback(() => {
+    for (const listener of viewportInteractionListeners) listener();
+    return false;
+  }, [viewportInteractionListeners]);
   const [queuedMessageScroll, setQueuedMessageScroll] = useState<MessageScrollRequest | null>(null);
   const cancelMessageScroll = useCallback(() => {
     const request = pendingMessageScrollRef.current;
@@ -678,6 +692,9 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
   // - Detached: the visible rows. LegendList keeps the first visible row in place, so history loading
   //   above or rows growing below leave what the user is reading where it is.
   const isFollowingEnd = bottomAnchorController.mode === "sticky-bottom";
+  const isFollowingEndRef = useRef(isFollowingEnd);
+  isFollowingEndRef.current = isFollowingEnd;
+  const isFollowingOutput = useCallback(() => isFollowingEndRef.current, []);
   // An end hold pins the end only while its row's bottom is the end. A reply landing below the row
   // drops the pin in the commit that mounts the reply, so the reply grows below the held row.
   const isEndHeld =
@@ -796,6 +813,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
       _occurrence?: ScrollToMessageOccurrence,
       completion?: StreamMessageScrollCompletion,
     ) => {
+      props.onProgrammaticJump?.();
       interruptReadingRestore();
       const list = listRef.current;
       if (
@@ -967,6 +985,8 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
       scrollToMessage,
       captureReadingAnchor,
       subscribeToScrollIntent,
+      subscribeToViewportInteraction,
+      isFollowingOutput,
     };
     viewportRef.current = handle;
     return () => {
@@ -980,8 +1000,10 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     captureReadingAnchor,
     holdRow,
     interruptReadingRestore,
+    isFollowingOutput,
     scrollToMessage,
     subscribeToScrollIntent,
+    subscribeToViewportInteraction,
     viewportRef,
   ]);
 
@@ -1272,7 +1294,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     isListPlaced &&
     historyStartPaginationState.visible;
   return (
-    <View style={viewportStyle}>
+    <View style={viewportStyle} onStartShouldSetResponderCapture={handleViewportInteractionCapture}>
       <LegendList<StreamItem>
         ref={listRef}
         data={rows}

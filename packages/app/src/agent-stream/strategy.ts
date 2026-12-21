@@ -73,6 +73,8 @@ export interface StreamViewportHandle {
   prepareForViewportChange: () => void;
   captureReadingAnchor?: () => StreamReadingAnchor | null;
   subscribeToScrollIntent?: (listener: () => void) => () => void;
+  subscribeToViewportInteraction?: (listener: () => void) => () => void;
+  isFollowingOutput?: () => boolean;
   /**
    * Run a disclosure's state change so the row that owns its trigger keeps the edge the trigger
    * sits on in place. Following output stops; it resumes if the change leaves the list at its end.
@@ -117,6 +119,7 @@ export interface StreamRenderInput {
   // The history row under the top of the viewport, for surfaces that mark where the reader
   // is in the transcript. Only the web viewport measures it today.
   onReadingPositionChange?: (rowId: string | null) => void;
+  onProgrammaticJump?: () => void;
   /** Row IDs intersecting the live visible viewport for scroll-spy positioning (empty when hidden/inactive). */
   onVisibleRowIdsChange?: (rowIds: readonly string[]) => void;
   onNearHistoryStart: () => Promise<boolean>;

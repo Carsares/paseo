@@ -3,7 +3,9 @@ import { useRetainedPanelActive } from "@/components/retained-panel";
 import { useAppActivelyFocused } from "@/hooks/use-app-visible";
 import { useStableEvent } from "@/hooks/use-stable-event";
 
-export const TOPIC_VIEWPORT_AUTO_READ_MS = 1500;
+export const TOPIC_VIEWPORT_AUTO_READ_MS = 700;
+export const ENTRY_VIEWPORT_AUTO_READ_MAX_RETRIES = 2;
+export const ENTRY_VIEWPORT_AUTO_READ_RETRY_BACKOFF_MS = 1500;
 
 export interface SeenTopicWatermark {
   /** Highest seen main-timeline seq (null when only thread entries or unsequenced items were seen). */
@@ -102,7 +104,7 @@ export interface UseTopicViewportReadInput {
 
 /**
  * Advances a topic's read watermark only after its measured unread region remains genuinely
- * visible inside an active, focused panel for TOPIC_VIEWPORT_AUTO_READ_MS (1.5s), bounded by
+ * visible inside an active, focused panel for TOPIC_VIEWPORT_AUTO_READ_MS (700ms), bounded by
  * the active workspace-entry read snapshot cap when present. Stops immediately whenever the
  * retained panel hides, the app loses focus, or the region scrolls out.
  */

@@ -182,6 +182,8 @@ import type {
 } from "@getpaseo/protocol/messages";
 import { classifyTopicCardReplies, projectTopicUnits, type TopicUnit } from "./topic-card/model";
 import {
+  ENTRY_VIEWPORT_AUTO_READ_MAX_RETRIES,
+  ENTRY_VIEWPORT_AUTO_READ_RETRY_BACKOFF_MS,
   TOPIC_VIEWPORT_AUTO_READ_MS,
   TopicViewportReadCapContext,
   clampSeenTopicWatermark,
@@ -429,6 +431,8 @@ function renderListEmptyComponent(input: {
 export interface AgentStreamViewHandle {
   scrollToBottom(reason?: BottomAnchorLocalRequest["reason"]): void;
   prepareForViewportChange(): void;
+  notifyComposerUserEngagement(): void;
+  beginMessageSubmit(): (() => void) | undefined;
 }
 
 type StreamPresentationResult = ReturnType<ReturnType<typeof createStreamPresentation>>;
@@ -533,6 +537,7 @@ async function runTopicJumpTimelineFetch(input: {
 }
 
 function useTopicMessageJumpEffect(input: {
+  onProgrammaticJump: () => void;
   isActive: boolean;
   isMainControl: boolean | undefined;
   resolvedServerId: string;
@@ -565,6 +570,10 @@ function useTopicMessageJumpEffect(input: {
   const [jumpFetchTick, setJumpFetchTick] = useState(0);
   const scrollAbort = useRef<AbortController | null>(null);
   const activeJumpId = pendingTopicMessageJump?.requestId;
+  const { onProgrammaticJump } = input;
+  useLayoutEffect(() => {
+    if (isActive && activeJumpId !== undefined) onProgrammaticJump();
+  }, [activeJumpId, isActive, onProgrammaticJump]);
   useEffect(
     () => () => {
       const request = scrollAbort.current;
@@ -2646,6 +2655,7 @@ function handlePermissionPendingTopicAttention(input: {
 }
 
 function usePendingTopicScrollEffect(input: {
+  onProgrammaticJump: () => void;
   isMainControl: boolean | undefined;
   isActive: boolean;
   hideSubagentReportsInStream: boolean;
@@ -2724,7 +2734,19 @@ function usePendingTopicScrollEffect(input: {
   const presentationRef = useRef(presentation);
   presentationRef.current = presentation;
   const [fetchTick, setFetchTick] = useState(0);
-  const activeRequestId = pendingScroll?.requestId;
+  const scrollInput = {
+    isActive,
+    isMainControl,
+    workspaceId,
+    paneTabId: paneContext?.tabId,
+    pending: pendingScroll,
+  };
+  const activePending = shouldProcessPendingTopicScroll(scrollInput) ? scrollInput.pending : null;
+  const activeRequestId = activePending?.requestId;
+  const { onProgrammaticJump } = input;
+  useLayoutEffect(() => {
+    if (activeRequestId !== undefined) onProgrammaticJump();
+  }, [activeRequestId, onProgrammaticJump]);
 
   useEffect(
     () => () => {
@@ -2743,15 +2765,7 @@ function usePendingTopicScrollEffect(input: {
   }, [agentId, resolvedServerId]);
 
   useEffect(() => {
-    const scrollInput = {
-      isActive,
-      isMainControl,
-      workspaceId,
-      paneTabId: paneContext?.tabId,
-      pending: pendingScroll,
-    };
-    if (!shouldProcessPendingTopicScroll(scrollInput)) return;
-    const activePending = scrollInput.pending;
+    if (!activePending) return;
     const { requestId, attention } = activePending;
     const finish = () => {
       if (resolvedAnchorRef.current?.requestId === requestId) {
@@ -2874,15 +2888,12 @@ function usePendingTopicScrollEffect(input: {
     handleTimelineHistoryLoadError,
     handleUpdateHostForLocate,
     hideSubagentReportsInStream,
-    isActive,
     isInitialHistoryLoading,
     isLoadingThreadEntries,
-    isMainControl,
     isTurnActive,
     mountedMessageIds,
-    paneContext?.tabId,
     pendingPermissionItems,
-    pendingScroll,
+    activePending,
     presentation,
     resolvedServerId,
     revealLoadedMessage,
@@ -2899,6 +2910,7 @@ function usePendingTopicScrollEffect(input: {
 }
 
 function useTimelineSubagentReportsSection(input: {
+  onProgrammaticJump: () => void;
   subagentReportsConfig: AgentStreamViewProps["subagentReportsConfig"];
   subagentReportDirectoryEnabled: boolean;
   isMainControl: boolean | undefined;
@@ -2933,7 +2945,6 @@ function useTimelineSubagentReportsSection(input: {
   outlineInset: number;
 }) {
   const isAppActivelyFocused = useAppActivelyFocused();
-  const [programmaticJumpSeq, setProgrammaticJumpSeq] = useState(0);
 
   const workspaceId = input.subagentReportsConfig?.workspaceId ?? "";
   const workspaceHasTopic = input.subagentReportsConfig?.workspaceHasTopic ?? false;
@@ -2974,7 +2985,7 @@ function useTimelineSubagentReportsSection(input: {
       onLanded: (landing?: SubagentReportJumpLanding) => void,
       onUnavailable: () => boolean,
     ) => {
-      setProgrammaticJumpSeq((value) => value + 1);
+      input.onProgrammaticJump();
       return startTimelineReportJump(report, onLanded, onUnavailable);
     },
   );
@@ -3050,7 +3061,6 @@ function useTimelineSubagentReportsSection(input: {
     activePromptBarGutters,
     activePromptBarBackdropLeft: subagentReports.isWideRailDocked ? subagentReports.railEnd : 0,
     onVisibleRowIdsChange: subagentReports.enabled ? onVisibleRowIdsChange : undefined,
-    programmaticJumpSeq,
   };
 }
 
@@ -3581,6 +3591,71 @@ function useTopicViewportAutoReadTimers(input: {
   ]);
 }
 
+interface EntryAutoReadAttemptState {
+  epoch: string | null;
+  revision: number | null;
+  status: "in_flight" | "retry_wait" | "retry_paused" | "exhausted" | "succeeded";
+  failureCount: number;
+  retryTimerId: ReturnType<typeof setTimeout> | null;
+}
+
+function clearAttemptRetryTimer(state: EntryAutoReadAttemptState): void {
+  if (state.retryTimerId !== null) {
+    clearTimeout(state.retryTimerId);
+    state.retryTimerId = null;
+  }
+}
+
+function reconcileEntryAutoReadAttempts(input: {
+  attempts: Map<string, EntryAutoReadAttemptState>;
+  activeByEntryId: ReadonlyMap<string, WorkspaceTopicReadOutput>;
+  summary: WorkspaceTopicReadSummary | null;
+  snapshotRevision: number | null;
+}): void {
+  const { attempts, activeByEntryId, summary, snapshotRevision } = input;
+  for (const [entryId, state] of attempts.entries()) {
+    if (
+      summary &&
+      (state.epoch !== summary.epoch ||
+        state.revision !== snapshotRevision ||
+        !summary.unreadEntryIds.includes(entryId))
+    ) {
+      clearAttemptRetryTimer(state);
+      attempts.delete(entryId);
+    } else if (!activeByEntryId.has(entryId) && state.status === "retry_wait") {
+      clearAttemptRetryTimer(state);
+      state.status = "retry_paused";
+    }
+  }
+}
+
+function pauseEntryAutoReadTimers(
+  timers: Map<string, { epoch: string | null; timerId: ReturnType<typeof setTimeout> }>,
+  attempts: Map<string, EntryAutoReadAttemptState>,
+): void {
+  for (const entry of timers.values()) clearTimeout(entry.timerId);
+  timers.clear();
+  for (const state of attempts.values()) {
+    clearAttemptRetryTimer(state);
+    if (state.status === "retry_wait") {
+      state.status = "retry_paused";
+    }
+  }
+}
+
+function pruneStaleDwellTimers(
+  timers: Map<string, { epoch: string | null; timerId: ReturnType<typeof setTimeout> }>,
+  activeByEntryId: ReadonlyMap<string, WorkspaceTopicReadOutput>,
+  summaryEpoch: string | null,
+): void {
+  for (const [entryId, running] of timers.entries()) {
+    if (!activeByEntryId.has(entryId) || running.epoch !== summaryEpoch) {
+      clearTimeout(running.timerId);
+      timers.delete(entryId);
+    }
+  }
+}
+
 function useTopicEntryViewportAutoReadTimers(input: {
   useTopicReadEntries: boolean;
   canAdvance: boolean;
@@ -3592,6 +3667,7 @@ function useTopicEntryViewportAutoReadTimers(input: {
   workspaceId: string;
   agentId: string;
   summary: WorkspaceTopicReadSummary | null;
+  snapshotRevision: number | null;
   visibleUnreadEntries: readonly WorkspaceTopicReadOutput[];
 }) {
   const {
@@ -3605,71 +3681,239 @@ function useTopicEntryViewportAutoReadTimers(input: {
     workspaceId,
     agentId,
     summary,
+    snapshotRevision,
     visibleUnreadEntries,
   } = input;
   const timersRef = useRef(
-    new Map<string, { token: string; timerId: ReturnType<typeof setTimeout> }>(),
+    new Map<string, { epoch: string | null; timerId: ReturnType<typeof setTimeout> }>(),
   );
-  const attemptedTokensRef = useRef(new Map<string, string>());
+  const attemptStateRef = useRef(new Map<string, EntryAutoReadAttemptState>());
+  const scopeVersionRef = useRef(0);
+  const [retryScheduleTick, setRetryScheduleTick] = useState(0);
   const latestSummaryRef = useRef(summary);
   latestSummaryRef.current = summary;
+  const latestSnapshotRevisionRef = useRef(snapshotRevision);
+  latestSnapshotRevisionRef.current = snapshotRevision;
+  const visibleUnreadEntryIdsRef = useRef(new Set<string>());
+  visibleUnreadEntryIdsRef.current = new Set(visibleUnreadEntries.map((entry) => entry.entryId));
+
+  const scheduleRetryTimer = useStableEvent(
+    (entryId: string, state: EntryAutoReadAttemptState, requestScopeVersion: number) => {
+      clearAttemptRetryTimer(state);
+      state.status = "retry_wait";
+      state.retryTimerId = setTimeout(() => {
+        state.retryTimerId = null;
+        if (
+          scopeVersionRef.current !== requestScopeVersion ||
+          attemptStateRef.current.get(entryId) !== state
+        ) {
+          return;
+        }
+        if (
+          !canAdvanceRef.current ||
+          !userScrollEngagedRef.current ||
+          !getIsAppActivelyFocused() ||
+          !visibleUnreadEntryIdsRef.current.has(entryId)
+        ) {
+          state.status = "retry_paused";
+          return;
+        }
+        const liveSummary = latestSummaryRef.current;
+        const liveRevision = latestSnapshotRevisionRef.current;
+        if (!liveSummary) {
+          state.status = "retry_paused";
+          return;
+        }
+        if (!liveSummary.unreadEntryIds.includes(entryId)) {
+          attemptStateRef.current.delete(entryId);
+          return;
+        }
+        if (liveSummary.epoch !== state.epoch || liveRevision !== state.revision) {
+          attemptStateRef.current.delete(entryId);
+          setRetryScheduleTick((value) => value + 1);
+          return;
+        }
+        dispatchEntryRead(entryId, state.epoch);
+      }, ENTRY_VIEWPORT_AUTO_READ_RETRY_BACKOFF_MS);
+    },
+  );
+
+  const settleEntryReadAttempt = useStableEvent(
+    (attempt: {
+      entryId: string;
+      expectedEpoch: string | null;
+      startedRevision: number | null;
+      requestScopeVersion: number;
+      attemptState: EntryAutoReadAttemptState;
+      applied: boolean;
+    }) => {
+      const {
+        entryId,
+        expectedEpoch,
+        startedRevision,
+        requestScopeVersion,
+        attemptState,
+        applied,
+      } = attempt;
+      if (
+        scopeVersionRef.current !== requestScopeVersion ||
+        attemptStateRef.current.get(entryId) !== attemptState
+      ) {
+        return;
+      }
+      if (applied) {
+        attemptState.status = "succeeded";
+        return;
+      }
+      const currentSummary = latestSummaryRef.current;
+      const currentRevision = latestSnapshotRevisionRef.current;
+      if (currentSummary && !currentSummary.unreadEntryIds.includes(entryId)) {
+        attemptStateRef.current.delete(entryId);
+        return;
+      }
+      if (
+        currentSummary &&
+        (currentSummary.epoch !== expectedEpoch || currentRevision !== startedRevision)
+      ) {
+        attemptStateRef.current.delete(entryId);
+        setRetryScheduleTick((value) => value + 1);
+        return;
+      }
+      const nextFailureCount = attemptState.failureCount + 1;
+      attemptState.failureCount = nextFailureCount;
+      if (nextFailureCount > ENTRY_VIEWPORT_AUTO_READ_MAX_RETRIES) {
+        attemptState.status = "exhausted";
+        return;
+      }
+      if (
+        currentSummary &&
+        canAdvanceRef.current &&
+        userScrollEngagedRef.current &&
+        getIsAppActivelyFocused() &&
+        visibleUnreadEntryIdsRef.current.has(entryId)
+      ) {
+        scheduleRetryTimer(entryId, attemptState, requestScopeVersion);
+      } else {
+        attemptState.status = "retry_paused";
+      }
+    },
+  );
+
+  const dispatchEntryRead = useStableEvent((entryId: string, expectedEpoch: string | null) => {
+    const runningDwell = timersRef.current.get(entryId);
+    if (runningDwell) {
+      clearTimeout(runningDwell.timerId);
+      timersRef.current.delete(entryId);
+    }
+    const liveSummary = latestSummaryRef.current;
+    const liveRevision = latestSnapshotRevisionRef.current;
+    if (
+      !liveSummary ||
+      liveSummary.epoch !== expectedEpoch ||
+      !liveSummary.unreadEntryIds.includes(entryId)
+    ) {
+      return;
+    }
+    const existing = attemptStateRef.current.get(entryId);
+    const sameSnapshot = existing?.epoch === expectedEpoch && existing.revision === liveRevision;
+    if (
+      sameSnapshot &&
+      (existing.status === "in_flight" ||
+        existing.status === "exhausted" ||
+        existing.status === "succeeded")
+    )
+      return;
+    if (existing) clearAttemptRetryTimer(existing);
+    const attemptState: EntryAutoReadAttemptState = {
+      epoch: expectedEpoch,
+      revision: liveRevision,
+      status: "in_flight",
+      failureCount: sameSnapshot ? existing.failureCount : 0,
+      retryTimerId: null,
+    };
+    const requestScopeVersion = scopeVersionRef.current;
+    attemptStateRef.current.set(entryId, attemptState);
+    void (async () => {
+      let applied = false;
+      try {
+        applied =
+          (await markWorkspaceTopicReadEntryOnHost({
+            queryClient,
+            serverId,
+            workspaceId,
+            mainAgentId: agentId,
+            entryId,
+            epoch: expectedEpoch,
+          })) === true;
+      } catch {
+        applied = false;
+      }
+      settleEntryReadAttempt({
+        entryId,
+        expectedEpoch,
+        startedRevision: liveRevision,
+        requestScopeVersion,
+        attemptState,
+        applied,
+      });
+    })();
+  });
 
   useEffect(() => {
     const timers = timersRef.current;
-    const attempted = attemptedTokensRef.current;
+    const attempts = attemptStateRef.current;
+    scopeVersionRef.current += 1;
     return () => {
+      scopeVersionRef.current += 1;
       for (const entry of timers.values()) clearTimeout(entry.timerId);
       timers.clear();
-      attempted.clear();
+      for (const state of attempts.values()) clearAttemptRetryTimer(state);
+      attempts.clear();
     };
   }, [agentId, serverId, workspaceId]);
 
   useEffect(() => {
+    void retryScheduleTick;
     const timers = timersRef.current;
-    const attempted = attemptedTokensRef.current;
+    const attempts = attemptStateRef.current;
+    const activeByEntryId = new Map<string, WorkspaceTopicReadOutput>();
+    if (useTopicReadEntries && summary) {
+      for (const entry of visibleUnreadEntries) {
+        activeByEntryId.set(entry.entryId, entry);
+      }
+    }
+
+    reconcileEntryAutoReadAttempts({
+      attempts,
+      activeByEntryId,
+      summary,
+      snapshotRevision,
+    });
+
     if (
       !useTopicReadEntries ||
       !canAdvance ||
       !userScrollEngaged ||
       !summary ||
-      visibleUnreadEntries.length === 0
+      activeByEntryId.size === 0
     ) {
-      for (const entry of timers.values()) clearTimeout(entry.timerId);
-      timers.clear();
-      if (visibleUnreadEntries.length === 0) {
-        attempted.clear();
-      }
+      pauseEntryAutoReadTimers(timers, attempts);
       return;
     }
 
     const summaryEpoch = summary.epoch;
-    const activeByEntryId = new Map<string, { entry: WorkspaceTopicReadOutput; token: string }>();
-    for (const entry of visibleUnreadEntries) {
-      activeByEntryId.set(entry.entryId, {
-        entry,
-        token: JSON.stringify([entry.entryId, summaryEpoch]),
-      });
-    }
+    pruneStaleDwellTimers(timers, activeByEntryId, summaryEpoch);
 
-    for (const [entryId, running] of timers.entries()) {
-      const next = activeByEntryId.get(entryId);
-      if (!next || next.token !== running.token) {
-        clearTimeout(running.timerId);
-        timers.delete(entryId);
+    const currentScopeVersion = scopeVersionRef.current;
+    for (const entry of activeByEntryId.values()) {
+      const attemptState = attempts.get(entry.entryId);
+      if (attemptState) {
+        if (attemptState.status === "retry_paused") {
+          scheduleRetryTimer(entry.entryId, attemptState, currentScopeVersion);
+        }
+        continue;
       }
-    }
-
-    // Clear attempted tokens only after the entry leaves the visible viewport so a rejected
-    // (`applied: false`) or failed mutation never loops while the item stays on screen.
-    for (const entryId of attempted.keys()) {
-      if (!activeByEntryId.has(entryId)) {
-        attempted.delete(entryId);
-      }
-    }
-
-    for (const { entry, token } of activeByEntryId.values()) {
-      if (attempted.get(entry.entryId) === token) continue;
-      if (timers.get(entry.entryId)?.token === token) continue;
+      if (timers.get(entry.entryId)?.epoch === summaryEpoch) continue;
       const timerId = setTimeout(() => {
         if (timers.get(entry.entryId)?.timerId === timerId) {
           timers.delete(entry.entryId);
@@ -3677,32 +3921,20 @@ function useTopicEntryViewportAutoReadTimers(input: {
         if (!canAdvanceRef.current || !userScrollEngagedRef.current || !getIsAppActivelyFocused()) {
           return;
         }
-        const liveSummary = latestSummaryRef.current;
-        if (
-          !liveSummary ||
-          liveSummary.epoch !== summaryEpoch ||
-          !liveSummary.unreadEntryIds.includes(entry.entryId)
-        ) {
-          return;
-        }
-        attempted.set(entry.entryId, token);
-        void markWorkspaceTopicReadEntryOnHost({
-          queryClient,
-          serverId,
-          workspaceId,
-          mainAgentId: agentId,
-          entryId: entry.entryId,
-          epoch: summaryEpoch,
-        }).catch(() => undefined);
+        dispatchEntryRead(entry.entryId, summaryEpoch);
       }, TOPIC_VIEWPORT_AUTO_READ_MS);
-      timers.set(entry.entryId, { token, timerId });
+      timers.set(entry.entryId, { epoch: summaryEpoch, timerId });
     }
   }, [
     agentId,
     canAdvance,
     canAdvanceRef,
+    dispatchEntryRead,
     queryClient,
+    retryScheduleTick,
+    scheduleRetryTimer,
     serverId,
+    snapshotRevision,
     summary,
     useTopicReadEntries,
     userScrollEngaged,
@@ -3710,6 +3942,8 @@ function useTopicEntryViewportAutoReadTimers(input: {
     visibleUnreadEntries,
     workspaceId,
   ]);
+
+  return { dispatchEntryRead };
 }
 
 function resolveMainViewportReadModes(input: {
@@ -3830,19 +4064,24 @@ function useTimelineWithThreadOutputs(input: {
   return { items, isFetchingThreadEntries };
 }
 
+type EntryViewportEngagementMode = "none" | "submit_follow_output" | "interactive";
+
 function useEntryViewportScrollEngagement(input: {
   useTopicReadEntries: boolean;
   isActive: boolean;
   isPaneFocused: boolean;
   isAppActivelyFocused: boolean;
   isInitialHistoryLoading: boolean;
-  canAdvanceEntriesRef: RefObject<boolean>;
-  programmaticJumpSeq: number;
+  isTimelineDetached: boolean;
+  canEngageEntriesRef: RefObject<boolean>;
   serverId: string;
   workspaceId: string;
   agentId: string;
   streamViewportHostNode: View | null;
+  nearBottom: NearBottom;
+  isFollowingOutput: () => boolean | undefined;
   subscribeToScrollIntent: (listener: () => void) => () => void;
+  subscribeToViewportInteraction: (listener: () => void) => () => void;
 }) {
   const {
     useTopicReadEntries,
@@ -3850,36 +4089,83 @@ function useEntryViewportScrollEngagement(input: {
     isPaneFocused,
     isAppActivelyFocused,
     isInitialHistoryLoading,
-    canAdvanceEntriesRef,
-    programmaticJumpSeq,
+    isTimelineDetached,
+    canEngageEntriesRef,
     serverId,
     workspaceId,
     agentId,
     streamViewportHostNode,
+    nearBottom,
+    isFollowingOutput,
     subscribeToScrollIntent,
+    subscribeToViewportInteraction,
   } = input;
-  // Entry-backed viewport dwell requires genuine user scroll engagement after mount/tab entry,
-  // focus loss, or any programmatic jump so initial positioning or background focus never wipes the screen.
-  const [userScrollEngaged, setUserScrollEngaged] = useState(false);
-  const userScrollEngagedRef = useRef(false);
+  // Entry-backed viewport dwell requires genuine present-user engagement after mount/tab entry,
+  // focus loss, or any programmatic jump so initial positioning, auto-focus, or background focus
+  // never silently swallows unread conclusions.
+  const [engagementMode, setEngagementMode] = useState<EntryViewportEngagementMode>("none");
+  const engagementModeRef = useRef<EntryViewportEngagementMode>("none");
+  const submitGeneration = useRef(0);
+  const isTimelineDetachedRef = useRef(isTimelineDetached);
+  isTimelineDetachedRef.current = isTimelineDetached;
+
+  const readIsFollowOutputAtBottom = useStableEvent(
+    () => !isTimelineDetachedRef.current && (isFollowingOutput() ?? nearBottom.get()),
+  );
+  const [isFollowOutputAtBottom, setIsFollowOutputAtBottom] = useState(true);
+
+  const userScrollEngaged =
+    engagementMode === "interactive" ||
+    (engagementMode === "submit_follow_output" && !isTimelineDetached && isFollowOutputAtBottom);
+  const userScrollEngagedRef = useRef(userScrollEngaged);
+  userScrollEngagedRef.current = userScrollEngaged;
+
+  const syncFollowOutput = useStableEvent(() => {
+    const next = readIsFollowOutputAtBottom();
+    setIsFollowOutputAtBottom((previous) => (previous === next ? previous : next));
+    if (engagementModeRef.current === "submit_follow_output") {
+      userScrollEngagedRef.current = next;
+    }
+  });
 
   const disarm = useCallback(() => {
+    submitGeneration.current += 1;
+    engagementModeRef.current = "none";
     userScrollEngagedRef.current = false;
-    setUserScrollEngaged(false);
+    setEngagementMode("none");
   }, []);
 
   const markUserScrollEngaged = useStableEvent(() => {
-    if (!canAdvanceEntriesRef.current || !getIsAppActivelyFocused()) return;
-    if (userScrollEngagedRef.current) return;
+    if (!canEngageEntriesRef.current || !getIsAppActivelyFocused()) return;
+    if (engagementModeRef.current === "interactive") return;
+    engagementModeRef.current = "interactive";
     userScrollEngagedRef.current = true;
-    setUserScrollEngaged(true);
+    setEngagementMode("interactive");
   });
 
-  useEffect(() => {
-    disarm();
-  }, [agentId, disarm, isActive, programmaticJumpSeq, serverId, useTopicReadEntries, workspaceId]);
+  const handleScrollIntent = useStableEvent(() => {
+    submitGeneration.current += 1;
+    markUserScrollEngaged();
+  });
 
-  useEffect(() => {
+  const markSubmitFollowOutputEngaged = useStableEvent(() => {
+    if (!canEngageEntriesRef.current || !getIsAppActivelyFocused()) return;
+    if (engagementModeRef.current === "interactive") return;
+    const following = readIsFollowOutputAtBottom();
+    setIsFollowOutputAtBottom(following);
+    engagementModeRef.current = "submit_follow_output";
+    userScrollEngagedRef.current = following;
+    setEngagementMode("submit_follow_output");
+  });
+
+  useLayoutEffect(() => {
+    disarm();
+    return () => {
+      submitGeneration.current += 1;
+    };
+  }, [agentId, disarm, isActive, serverId, useTopicReadEntries, workspaceId]);
+
+  useLayoutEffect(() => {
     if (isInitialHistoryLoading || !isPaneFocused || !isAppActivelyFocused) {
       disarm();
     }
@@ -3893,21 +4179,42 @@ function useEntryViewportScrollEngagement(input: {
   }, [disarm, isActive, useTopicReadEntries]);
 
   useEffect(() => {
+    if (!useTopicReadEntries || !isActive || engagementMode !== "submit_follow_output") return;
+    syncFollowOutput();
+    return nearBottom.subscribe(syncFollowOutput);
+  }, [engagementMode, isActive, nearBottom, syncFollowOutput, useTopicReadEntries]);
+
+  useEffect(() => {
     if (!useTopicReadEntries || !isActive) return;
-    return subscribeToScrollIntent(markUserScrollEngaged);
+    const unsubscribeScroll = subscribeToScrollIntent(handleScrollIntent);
+    const unsubscribeViewportInteraction = subscribeToViewportInteraction(markUserScrollEngaged);
+    return () => {
+      unsubscribeScroll();
+      unsubscribeViewportInteraction();
+    };
   }, [
     agentId,
+    handleScrollIntent,
     isActive,
     isInitialHistoryLoading,
     markUserScrollEngaged,
     serverId,
     streamViewportHostNode,
     subscribeToScrollIntent,
+    subscribeToViewportInteraction,
     useTopicReadEntries,
     workspaceId,
   ]);
 
-  return { userScrollEngaged, userScrollEngagedRef, markUserScrollEngaged };
+  return {
+    userScrollEngaged,
+    userScrollEngagedRef,
+    markUserScrollEngaged,
+    disarm,
+    submitGeneration,
+    markSubmitFollowOutputEngaged,
+    syncFollowOutput,
+  };
 }
 
 function useEntryTimelineViewportAutoRead(input: {
@@ -3918,19 +4225,24 @@ function useEntryTimelineViewportAutoRead(input: {
   isAppActivelyFocused: boolean;
   isInitialHistoryLoading: boolean;
   isAuthoritativeHistoryReady: boolean;
+  isTimelineDetached: boolean;
   cap: TopicViewportReadCap | null;
-  programmaticJumpSeq: number;
   queryClient: ReturnType<typeof useQueryClient>;
   serverId: string;
   workspaceId: string;
   agentId: string;
   timelineEpoch: string | null;
   summary: WorkspaceTopicReadSummary | null;
+  snapshotRevision: number | null;
   visibleRowIds: readonly string[];
+  visibleRowIdsRef: RefObject<readonly string[]>;
   displayedRows: readonly StreamItem[];
   threadEntries?: readonly TopicThreadEntry[];
   streamViewportHostNode: View | null;
+  nearBottom: NearBottom;
+  isFollowingOutput: () => boolean | undefined;
   subscribeToScrollIntent: (listener: () => void) => () => void;
+  subscribeToViewportInteraction: (listener: () => void) => () => void;
 }) {
   const {
     useTopicReadEntries,
@@ -3940,54 +4252,73 @@ function useEntryTimelineViewportAutoRead(input: {
     isAppActivelyFocused,
     isInitialHistoryLoading,
     isAuthoritativeHistoryReady,
+    isTimelineDetached,
     cap,
-    programmaticJumpSeq,
     queryClient,
     serverId,
     workspaceId,
     agentId,
     timelineEpoch,
     summary,
+    snapshotRevision,
     visibleRowIds,
+    visibleRowIdsRef,
     displayedRows,
     threadEntries,
     streamViewportHostNode,
+    nearBottom,
+    isFollowingOutput,
     subscribeToScrollIntent,
+    subscribeToViewportInteraction,
   } = input;
 
   const activeEntriesMode = useTopicReadEntries && entriesSupported;
   const capReadyForEntries = cap?.active ? cap.ready : true;
-  const canAdvanceEntries = Boolean(
+  const canEngageEntries = Boolean(
     activeEntriesMode &&
     isActive &&
     isPaneFocused &&
-    isAppActivelyFocused &&
     !isInitialHistoryLoading &&
     isAuthoritativeHistoryReady &&
     capReadyForEntries,
   );
+  const canEngageEntriesRef = useRef(canEngageEntries);
+  canEngageEntriesRef.current = canEngageEntries;
+
+  const canAdvanceEntries = Boolean(canEngageEntries && isAppActivelyFocused);
   const canAdvanceEntriesRef = useRef(canAdvanceEntries);
   canAdvanceEntriesRef.current = canAdvanceEntries;
 
-  const { userScrollEngaged, userScrollEngagedRef, markUserScrollEngaged } =
-    useEntryViewportScrollEngagement({
-      useTopicReadEntries: activeEntriesMode,
-      isActive,
-      isPaneFocused,
-      isAppActivelyFocused,
-      isInitialHistoryLoading,
-      canAdvanceEntriesRef,
-      programmaticJumpSeq,
-      serverId,
-      workspaceId,
-      agentId,
-      streamViewportHostNode,
-      subscribeToScrollIntent,
-    });
+  const {
+    userScrollEngaged,
+    userScrollEngagedRef,
+    markUserScrollEngaged,
+    disarm,
+    submitGeneration,
+    markSubmitFollowOutputEngaged,
+    syncFollowOutput,
+  } = useEntryViewportScrollEngagement({
+    useTopicReadEntries: activeEntriesMode,
+    isActive,
+    isPaneFocused,
+    isAppActivelyFocused,
+    isInitialHistoryLoading,
+    isTimelineDetached,
+    canEngageEntriesRef,
+    serverId,
+    workspaceId,
+    agentId,
+    streamViewportHostNode,
+    nearBottom,
+    isFollowingOutput,
+    subscribeToScrollIntent,
+    subscribeToViewportInteraction,
+  });
 
   const activeTopicReadSummary = activeEntriesMode ? summary : null;
+
   const visibleUnreadEntries = useMemo(() => {
-    if (!canAdvanceEntries || !userScrollEngaged || !activeTopicReadSummary) return [];
+    if (!activeTopicReadSummary || visibleRowIds.length === 0) return [];
     return resolveVisibleUnreadMainOutputEntries({
       visibleRowIds,
       displayedRows,
@@ -3995,17 +4326,9 @@ function useEntryTimelineViewportAutoRead(input: {
       timelineEpoch,
       threadEntries,
     });
-  }, [
-    activeTopicReadSummary,
-    canAdvanceEntries,
-    displayedRows,
-    threadEntries,
-    timelineEpoch,
-    userScrollEngaged,
-    visibleRowIds,
-  ]);
+  }, [activeTopicReadSummary, displayedRows, threadEntries, timelineEpoch, visibleRowIds]);
 
-  useTopicEntryViewportAutoReadTimers({
+  const { dispatchEntryRead } = useTopicEntryViewportAutoReadTimers({
     useTopicReadEntries: activeEntriesMode,
     canAdvance: canAdvanceEntries,
     canAdvanceRef: canAdvanceEntriesRef,
@@ -4016,10 +4339,42 @@ function useEntryTimelineViewportAutoRead(input: {
     workspaceId,
     agentId,
     summary: activeTopicReadSummary,
+    snapshotRevision,
     visibleUnreadEntries,
   });
 
-  return { markUserScrollEngaged };
+  const completeSubmit = useStableEvent(
+    (generation: number, submittedRows: ReadonlySet<string>) => {
+      if (
+        generation !== submitGeneration.current ||
+        !canAdvanceEntries ||
+        !getIsAppActivelyFocused()
+      )
+        return;
+      if (activeTopicReadSummary) {
+        const stillVisible = visibleRowIdsRef.current.filter((id) => submittedRows.has(id));
+        const entries = resolveVisibleUnreadMainOutputEntries({
+          visibleRowIds: stillVisible,
+          displayedRows,
+          topicReadSummary: activeTopicReadSummary,
+          timelineEpoch,
+          threadEntries,
+        });
+        for (const entry of entries) dispatchEntryRead(entry.entryId, activeTopicReadSummary.epoch);
+      }
+      markSubmitFollowOutputEngaged();
+    },
+  );
+
+  const beginMessageSubmit = useStableEvent(() => {
+    if (!canAdvanceEntries || !getIsAppActivelyFocused()) return;
+    const generation = submitGeneration.current;
+    const submittedRows = new Set(visibleRowIdsRef.current);
+    // Only this submission owns the callback. Rejection drops it without publishing any state.
+    return () => completeSubmit(generation, submittedRows);
+  });
+
+  return { markUserScrollEngaged, disarm, beginMessageSubmit, syncFollowOutput };
 }
 
 function useMainTimelineViewportRead(input: {
@@ -4027,6 +4382,7 @@ function useMainTimelineViewportRead(input: {
   isActive: boolean;
   isInitialHistoryLoading: boolean;
   isAuthoritativeHistoryReady: boolean;
+  isTimelineDetached: boolean;
   subagentReportsConfig?: AgentStreamViewProps["subagentReportsConfig"];
   fallbackWorkspaceId?: string;
   serverId: string;
@@ -4039,9 +4395,11 @@ function useMainTimelineViewportRead(input: {
   timelineSubagentAnchors?: AgentStreamViewProps["timelineSubagentAnchors"];
   client: DaemonClient | null;
   subagentReportsEnabled: boolean;
-  programmaticJumpSeq: number;
   streamViewportHostNode: View | null;
+  nearBottom: NearBottom;
+  isFollowingOutput: () => boolean | undefined;
   subscribeToScrollIntent: (listener: () => void) => () => void;
+  subscribeToViewportInteraction: (listener: () => void) => () => void;
   onSubagentReportVisibleRowIdsChange?: (visibleRowIds: readonly string[]) => void;
 }) {
   const {
@@ -4049,6 +4407,7 @@ function useMainTimelineViewportRead(input: {
     isActive,
     isInitialHistoryLoading,
     isAuthoritativeHistoryReady,
+    isTimelineDetached,
     subagentReportsConfig,
     fallbackWorkspaceId,
     serverId,
@@ -4062,9 +4421,11 @@ function useMainTimelineViewportRead(input: {
     client,
     onSubagentReportVisibleRowIdsChange,
     subagentReportsEnabled,
-    programmaticJumpSeq,
     streamViewportHostNode,
+    nearBottom,
+    isFollowingOutput,
     subscribeToScrollIntent,
+    subscribeToViewportInteraction,
   } = input;
   const queryClient = useQueryClient();
   const isAppActivelyFocused = useAppActivelyFocused();
@@ -4090,8 +4451,10 @@ function useMainTimelineViewportRead(input: {
   });
 
   const [visibleRowIds, setVisibleRowIds] = useState<readonly string[]>([]);
+  const visibleRowIdsRef = useRef<readonly string[]>([]);
   const reportVisibleRowIds = useStableEvent((nextIds: readonly string[]) => {
     if (!enabled) return;
+    visibleRowIdsRef.current = nextIds;
     setVisibleRowIds((current) =>
       areStringArraysEqual(current, nextIds) ? current : [...nextIds],
     );
@@ -4099,6 +4462,7 @@ function useMainTimelineViewportRead(input: {
 
   useEffect(() => {
     if (!enabled || !isActive) {
+      visibleRowIdsRef.current = [];
       setVisibleRowIds((current) => (current.length === 0 ? current : []));
     }
   }, [agentId, enabled, isActive, serverId, workspaceId]);
@@ -4127,28 +4491,34 @@ function useMainTimelineViewportRead(input: {
   const canAdvanceLegacyRef = useRef(canAdvanceLegacy);
   canAdvanceLegacyRef.current = canAdvanceLegacy;
 
-  const { markUserScrollEngaged } = useEntryTimelineViewportAutoRead({
-    useTopicReadEntries,
-    entriesSupported: topicReadState.entriesSupported,
-    isActive,
-    isPaneFocused,
-    isAppActivelyFocused,
-    isInitialHistoryLoading,
-    isAuthoritativeHistoryReady,
-    cap,
-    programmaticJumpSeq,
-    queryClient,
-    serverId,
-    workspaceId,
-    agentId,
-    timelineEpoch,
-    summary: topicReadState.snapshot?.summary ?? null,
-    visibleRowIds,
-    displayedRows,
-    threadEntries: cachedThreadEntries,
-    streamViewportHostNode,
-    subscribeToScrollIntent,
-  });
+  const { markUserScrollEngaged, disarm, beginMessageSubmit, syncFollowOutput } =
+    useEntryTimelineViewportAutoRead({
+      useTopicReadEntries,
+      entriesSupported: topicReadState.entriesSupported,
+      isActive,
+      isPaneFocused,
+      isAppActivelyFocused,
+      isInitialHistoryLoading,
+      isAuthoritativeHistoryReady,
+      isTimelineDetached,
+      cap,
+      queryClient,
+      serverId,
+      workspaceId,
+      agentId,
+      timelineEpoch,
+      summary: topicReadState.snapshot?.summary ?? null,
+      snapshotRevision: topicReadState.snapshot?.revision ?? null,
+      visibleRowIds,
+      visibleRowIdsRef,
+      displayedRows,
+      threadEntries: cachedThreadEntries,
+      streamViewportHostNode,
+      nearBottom,
+      isFollowingOutput,
+      subscribeToScrollIntent,
+      subscribeToViewportInteraction,
+    });
 
   const visibleRowIdSet = useMemo(() => new Set(visibleRowIds), [visibleRowIds]);
   const visibleTopicCandidates = useMemo(() => {
@@ -4214,6 +4584,9 @@ function useMainTimelineViewportRead(input: {
     enabled,
     reportVisibleRowIds,
     markUserScrollEngaged,
+    disarm,
+    beginMessageSubmit,
+    syncFollowOutput,
     onVisibleRowIdsChange:
       subagentReportsEnabled || enabled ? handleCombinedVisibleRowIdsChange : undefined,
   };
@@ -5009,31 +5382,21 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       cancelJump,
       onError: handleTimelineHistoryLoadError,
     });
+    const disarmViewportRead = useStableEvent((): void => mainTimelineViewportRead.disarm());
     const scrollToBottom = useStableEvent(() => {
       nearBottom.confirmReadingIntent();
       navigateToTail();
     });
     const jumpToOutlinePrompt = useStableEvent((seq: number) => {
+      disarmViewportRead();
       cancelTailRequest();
       jumpToPrompt(seq);
     });
     const returnToOutlinePosition = useStableEvent(() => {
+      disarmViewportRead();
       cancelTailRequest();
       chatOutline.returnToReadingPosition();
     });
-
-    useImperativeHandle(
-      ref,
-      () => ({
-        scrollToBottom(reason = "jump-to-bottom") {
-          viewportRef.current?.scrollToBottom(reason);
-        },
-        prepareForViewportChange() {
-          viewportRef.current?.prepareForViewportChange();
-        },
-      }),
-      [],
-    );
 
     const setInlineDetailsExpanded = useCallback(
       (itemId: string, expanded: boolean) => {
@@ -5090,7 +5453,15 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       (listener: () => void) =>
         viewportRef.current?.subscribeToScrollIntent?.(listener) ?? (() => undefined),
     );
+    const subscribeToViewportInteraction = useStableEvent(
+      (listener: () => void) =>
+        viewportRef.current?.subscribeToViewportInteraction?.(listener) ?? (() => undefined),
+    );
+    const isViewportFollowingOutput = useStableEvent(() =>
+      viewportRef.current?.isFollowingOutput?.(),
+    );
     useTopicMessageJumpEffect({
+      onProgrammaticJump: disarmViewportRead,
       isActive,
       isMainControl,
       resolvedServerId,
@@ -5680,8 +6051,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       activePromptBarGutters,
       activePromptBarBackdropLeft,
       onVisibleRowIdsChange: handleSubagentReportVisibleRowIdsChange,
-      programmaticJumpSeq,
     } = useTimelineSubagentReportsSection({
+      onProgrammaticJump: disarmViewportRead,
       subagentReportsConfig,
       subagentReportDirectoryEnabled,
       isMainControl,
@@ -5717,6 +6088,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       isActive,
       isInitialHistoryLoading: Boolean(isInitialHistoryLoading),
       isAuthoritativeHistoryReady,
+      isTimelineDetached,
       subagentReportsConfig,
       fallbackWorkspaceId: context.workspaceId,
       serverId: resolvedServerId,
@@ -5729,17 +6101,41 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       timelineSubagentAnchors,
       client,
       subagentReportsEnabled: subagentReports.enabled,
-      programmaticJumpSeq,
       streamViewportHostNode: streamViewportHost.node,
+      nearBottom,
+      isFollowingOutput: isViewportFollowingOutput,
       subscribeToScrollIntent,
+      subscribeToViewportInteraction,
       onSubagentReportVisibleRowIdsChange: handleSubagentReportVisibleRowIdsChange,
     });
+    const { markUserScrollEngaged, beginMessageSubmit, syncFollowOutput } =
+      mainTimelineViewportRead;
+    useImperativeHandle(
+      ref,
+      () => ({
+        scrollToBottom(reason = "jump-to-bottom") {
+          if (reason !== "message-sent") disarmViewportRead();
+          viewportRef.current?.scrollToBottom(reason);
+          if (reason === "message-sent") syncFollowOutput();
+        },
+        prepareForViewportChange() {
+          viewportRef.current?.prepareForViewportChange();
+        },
+        notifyComposerUserEngagement: markUserScrollEngaged,
+        beginMessageSubmit,
+      }),
+      [beginMessageSubmit, disarmViewportRead, markUserScrollEngaged, syncFollowOutput],
+    );
+    useLayoutEffect(() => {
+      if (routeBottomAnchorRequest?.requestKey !== undefined) disarmViewportRead();
+    }, [disarmViewportRead, routeBottomAnchorRequest?.requestKey]);
     const handleVisibleRowIdsChange = mainTimelineViewportRead.onVisibleRowIdsChange;
     const handleUserScrollToBottom = useStableEvent(() => {
-      mainTimelineViewportRead.markUserScrollEngaged();
+      markUserScrollEngaged();
       scrollToBottom();
     });
     usePendingTopicScrollEffect({
+      onProgrammaticJump: disarmViewportRead,
       isMainControl,
       isActive,
       hideSubagentReportsInStream: hideSubagentReports,
@@ -5843,6 +6239,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                       onNearBottomChange: nearBottom.set,
                       onReadingPositionChange: handleReadingPositionChange,
                       onVisibleRowIdsChange: handleVisibleRowIdsChange,
+                      onProgrammaticJump: disarmViewportRead,
                       onNearHistoryStart: loadOlder,
                       isLoadingOlderHistory: isLoadingOlder,
                       hasOlderHistory: hasOlder,

@@ -795,12 +795,24 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
       container.removeEventListener("pointerdown", onPointer, true);
     };
   });
+  const subscribeToViewportInteraction = useStableEvent((listener: () => void) => {
+    const container = scrollContainerRef.current;
+    if (!container) return () => {};
+    container.addEventListener("pointerdown", listener, { capture: true, passive: true });
+    container.addEventListener("click", listener, { capture: true, passive: true });
+    return () => {
+      container.removeEventListener("pointerdown", listener, true);
+      container.removeEventListener("click", listener, true);
+    };
+  });
+  const isFollowingOutput = useCallback(() => followOutputRef.current, []);
   const scrollToDisplayRow = useStableEvent(
     (
       messageId: string,
       occurrence?: ScrollToMessageOccurrence,
       completion?: StreamMessageScrollCompletion,
     ) => {
+      props.onProgrammaticJump?.();
       const saved = completion?.readingAnchor;
       if (!saved) return scrollToMessage(messageId, occurrence, completion);
       const targetTop = () => {
@@ -1305,6 +1317,7 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
         setFollowOutput(true);
         cancelPendingStickToBottom();
         forceStickToBottom();
+        reportReadingPosition();
       },
       prepareForViewportChange: () => {
         if (!followOutputRef.current) {
@@ -1323,6 +1336,8 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
       },
       captureReadingAnchor,
       subscribeToScrollIntent,
+      subscribeToViewportInteraction,
+      isFollowingOutput,
       scrollToMessage: scrollToDisplayRow,
     };
     viewportRef.current = handle;
@@ -1336,11 +1351,14 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     cancelPendingStickToBottom,
     captureReadingAnchor,
     forceStickToBottom,
+    isFollowingOutput,
     measureRows,
     readingAnchor,
+    reportReadingPosition,
     scheduleStickToBottom,
     scrollToDisplayRow,
     subscribeToScrollIntent,
+    subscribeToViewportInteraction,
     viewportRef,
   ]);
 

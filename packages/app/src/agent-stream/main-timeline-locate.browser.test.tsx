@@ -51,6 +51,11 @@ import {
 import { TimelineQuoteTargetContext } from "./source-header";
 import { createTopicMessageJumpStore, TopicMessageJumpProvider } from "./topic-message-jump-store";
 import { useAgentStreamTail } from "./use-agent-stream-tail";
+import {
+  ENTRY_VIEWPORT_AUTO_READ_MAX_RETRIES,
+  ENTRY_VIEWPORT_AUTO_READ_RETRY_BACKOFF_MS,
+  TOPIC_VIEWPORT_AUTO_READ_MS,
+} from "./topic-card/use-topic-viewport-read";
 import { AgentStreamView, type AgentStreamViewProps } from "./view";
 
 const serverId = "srv_main_timeline_locate";
@@ -3307,3 +3312,275 @@ it("allows a legitimate jump-owned refresh to an opaque lexicographically smalle
   expect(addQuoteAttachment).toHaveBeenCalledTimes(1);
   expect(toast.error).not.toHaveBeenCalled();
 });
+
+function makeViewportReadEntries() {
+  const tail = makeRecentTail();
+  const offscreenTopItem = tail[1]!;
+  const bottomVisibleItem = tail.at(-1)!;
+  const offscreenEntry = {
+    entryId: `main-output:message:${offscreenTopItem.id}`,
+    messageId: offscreenTopItem.id,
+    kind: "finding" as const,
+    preview: "Top off-screen unread finding",
+    timestampMs: Date.parse(timestamp) + 1,
+    seq: offscreenTopItem.timelineCursor!.seq,
+    topicKey: `msg:${tail[0]!.id}`,
+  };
+  const visibleEntry = {
+    entryId: `main-output:message:${bottomVisibleItem.id}`,
+    messageId: bottomVisibleItem.id,
+    kind: "finding" as const,
+    preview: "Bottom visible unread finding",
+    timestampMs: Date.parse(timestamp) + 2,
+    seq: bottomVisibleItem.timelineCursor!.seq,
+    topicKey: `msg:${tail.at(-2)!.id}`,
+  };
+  const entries = [offscreenEntry, visibleEntry];
+  return { tail, bottomVisibleItem, offscreenEntry, visibleEntry, entries };
+}
+
+it("engages entry viewport auto-read on transcript click after 700ms dwell, cancels on blur, never swallows on mount or rail exposure, and leaves off-screen entries unread", async () => {
+  expect(TOPIC_VIEWPORT_AUTO_READ_MS).toBe(700);
+  const { tail, bottomVisibleItem, offscreenEntry, visibleEntry, entries } =
+    makeViewportReadEntries();
+  let revision = 1;
+  let unreadEntryIds = entries.map((entry) => entry.entryId);
+  const baseSnapshot: WorkspaceTopicReadSnapshot = {
+    workspaceId,
+    mainAgentId: agentId,
+    revision,
+    watermarkEpoch: epoch,
+    watermarkSeq: 0,
+    watermarkTimestampMs: 0,
+    topics: [],
+    summary: { epoch, entries, unreadEntryIds },
+  };
+  await setupHarness({
+    initialTail: tail,
+    topicReadSnapshot: baseSnapshot,
+  });
+  const mark = vi.spyOn(client!, "markWorkspaceTopicReadEntry").mockImplementation(async (req) => {
+    unreadEntryIds = unreadEntryIds.filter((id) => id !== req.entryId);
+    return {
+      requestId: `mark-${++revision}`,
+      snapshot: {
+        ...baseSnapshot,
+        revision,
+        summary: { epoch, entries, unreadEntryIds },
+      },
+      applied: true,
+      error: null,
+    };
+  });
+
+  // Confirm bottom reply is visible and top reply is genuinely off-screen.
+  await expect.element(page.getByText("Recent Main Control reply 12")).toBeVisible();
+  const scroller = host.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
+  expect(scroller.scrollHeight).toBeGreaterThan(scroller.clientHeight + 200);
+
+  // 1. Initial mount + middle rail exposure alone must NOT mark read after > 700ms.
+  await openReportsDrawer();
+  await expect
+    .element(page.getByTestId(`subagent-report-unread-dot-${visibleEntry.entryId}`))
+    .toBeVisible();
+  await expect
+    .element(page.getByTestId(`subagent-report-unread-dot-${offscreenEntry.entryId}`))
+    .toBeVisible();
+  await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 250));
+  expect(mark).not.toHaveBeenCalled();
+
+  // 2. Click transcript body to engage, then blur before 700ms dwell finishes -> timer cancels cleanly.
+  const bottomRow = host.querySelector<HTMLElement>(
+    `[data-history-row-id="${bottomVisibleItem.id}"]`,
+  )!;
+  expect(bottomRow).not.toBeNull();
+  await userEvent.click(bottomRow);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  hasFocusSpy!.mockReturnValue(false);
+  window.dispatchEvent(new Event("blur"));
+  await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 250));
+  expect(mark).not.toHaveBeenCalled();
+
+  // 3. Refocus window without interaction -> stays disarmed and does NOT auto-mark.
+  hasFocusSpy!.mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 250));
+  expect(mark).not.toHaveBeenCalled();
+
+  // 4. Click transcript body while focused -> marks ONLY the visible bottom entry read after 700ms;
+  //    off-screen top entry remains unread.
+  await userEvent.click(bottomRow);
+  await expect
+    .poll(() => mark.mock.calls.map(([req]) => req.entryId), {
+      timeout: TOPIC_VIEWPORT_AUTO_READ_MS + 1000,
+    })
+    .toEqual([visibleEntry.entryId]);
+  await expect
+    .element(page.getByTestId(`subagent-report-unread-dot-${visibleEntry.entryId}`))
+    .not.toBeInTheDocument();
+  await expect
+    .element(page.getByTestId(`subagent-report-unread-dot-${offscreenEntry.entryId}`))
+    .toBeVisible();
+});
+
+it("disarms transcript dwell on loaded message and pending topic jumps", async () => {
+  const { tail, offscreenEntry, visibleEntry, entries } = makeViewportReadEntries();
+  const { jumpStore } = await setupHarness({
+    initialTail: tail,
+    topicReadSnapshot: {
+      workspaceId,
+      mainAgentId: agentId,
+      revision: 1,
+      watermarkEpoch: epoch,
+      watermarkSeq: 0,
+      watermarkTimestampMs: 0,
+      topics: [],
+      summary: { epoch, entries, unreadEntryIds: entries.map((entry) => entry.entryId) },
+    },
+  });
+  const mark = vi.spyOn(client!, "markWorkspaceTopicReadEntry").mockResolvedValue({
+    requestId: "unexpected-read",
+    snapshot: null,
+    applied: false,
+    error: null,
+  });
+  const scroller = host.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
+  await expect.element(page.getByText("Recent Main Control reply 12")).toBeVisible();
+  await userEvent.click(page.getByText("Recent Main Control reply 12"));
+  jumpStore.requestJump({
+    serverId,
+    agentId,
+    destination: "timeline",
+    itemId: null,
+    messageId: offscreenEntry.messageId,
+    epoch,
+    seq: offscreenEntry.seq,
+  });
+  await expect.poll(() => jumpStore.getIntent()).toBeNull();
+  await expect.poll(() => scroller.scrollTop).toBeLessThan(scroller.clientHeight);
+  await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 200));
+  expect(mark).not.toHaveBeenCalled();
+
+  await userEvent.click(
+    host.querySelector<HTMLElement>(`[data-history-row-id="${offscreenEntry.messageId}"]`)!,
+  );
+  const key = buildTopicAgentKey(serverId, agentId);
+  useTopicStreamViewStore.getState().requestScrollToTopic(key, visibleEntry.topicKey, true, {
+    workspaceId,
+    rootMessageId: tail.at(-2)!.id,
+  });
+  await expect
+    .poll(() => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[key])
+    .toBeNull();
+  await expect.poll(() => scroller.scrollTop).toBeGreaterThan(scroller.clientHeight);
+  await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 200));
+  expect(mark).not.toHaveBeenCalled();
+});
+
+it(
+  "keeps in-flight and exhausted reads across scrolling and unlocks on revision change",
+  { timeout: 12000 },
+  async () => {
+    const tail = makeRecentTail();
+    const bottomVisibleItem = tail.at(-1)!;
+    const visibleEntry = {
+      entryId: `main-output:message:${bottomVisibleItem.id}`,
+      messageId: bottomVisibleItem.id,
+      kind: "finding" as const,
+      preview: "Retryable visible finding",
+      timestampMs: Date.parse(timestamp) + 2,
+      seq: bottomVisibleItem.timelineCursor!.seq,
+      topicKey: `msg:${tail.at(-2)!.id}`,
+    };
+    const initialSnapshot: WorkspaceTopicReadSnapshot = {
+      workspaceId,
+      mainAgentId: agentId,
+      revision: 1,
+      watermarkEpoch: epoch,
+      watermarkSeq: 0,
+      watermarkTimestampMs: 0,
+      topics: [],
+      summary: { epoch, entries: [visibleEntry], unreadEntryIds: [visibleEntry.entryId] },
+    };
+    await setupHarness({
+      initialTail: tail,
+      topicReadSnapshot: initialSnapshot,
+    });
+
+    const first =
+      Promise.withResolvers<Awaited<ReturnType<DaemonClient["markWorkspaceTopicReadEntry"]>>>();
+    const mark = vi
+      .spyOn(client!, "markWorkspaceTopicReadEntry")
+      .mockReturnValueOnce(first.promise)
+      .mockRejectedValueOnce(new Error("transient network error"))
+      .mockResolvedValueOnce({
+        requestId: "fail-3",
+        snapshot: null,
+        applied: false,
+        error: null,
+      })
+      .mockResolvedValue({
+        requestId: "ok-4",
+        snapshot: {
+          ...initialSnapshot,
+          revision: 3,
+          summary: { epoch, entries: [visibleEntry], unreadEntryIds: [] },
+        },
+        applied: true,
+        error: null,
+      });
+
+    await expect.element(page.getByText("Recent Main Control reply 12")).toBeVisible();
+    const bottomRow = host.querySelector<HTMLElement>(
+      `[data-history-row-id="${bottomVisibleItem.id}"]`,
+    )!;
+    await userEvent.click(bottomRow);
+
+    const scroller = host.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
+    async function scrollAwayAndBack() {
+      scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -500 }));
+      scroller.scrollTop = 0;
+      await expect.element(page.getByTestId("scroll-to-bottom-button")).toBeVisible();
+      await userEvent.click(page.getByTestId("scroll-to-bottom-button"));
+      await expect
+        .poll(() => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop)
+        .toBeLessThan(2);
+      await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 200));
+    }
+    await expect.poll(() => mark.mock.calls.length).toBe(1);
+    await scrollAwayAndBack();
+    expect(mark).toHaveBeenCalledTimes(1);
+    first.resolve({ requestId: "fail-1", snapshot: null, applied: false, error: null });
+
+    // Initial attempt + ENTRY_VIEWPORT_AUTO_READ_MAX_RETRIES (2) = 3 total attempts on revision 1.
+    const expectedSameRevisionAttempts = 1 + ENTRY_VIEWPORT_AUTO_READ_MAX_RETRIES;
+    await expect
+      .poll(() => mark.mock.calls.length, {
+        timeout:
+          TOPIC_VIEWPORT_AUTO_READ_MS +
+          ENTRY_VIEWPORT_AUTO_READ_RETRY_BACKOFF_MS * ENTRY_VIEWPORT_AUTO_READ_MAX_RETRIES +
+          2000,
+      })
+      .toBe(expectedSameRevisionAttempts);
+
+    await scrollAwayAndBack();
+    expect(mark).toHaveBeenCalledTimes(expectedSameRevisionAttempts);
+
+    // Snapshot revision advances (1 -> 2) while entry is still unread: unlocks immediately and succeeds.
+    queryClient.setQueryData(workspaceTopicReadQueryKey(serverId, workspaceId, agentId), {
+      ...initialSnapshot,
+      revision: 2,
+    });
+    await expect
+      .poll(() => mark.mock.calls.length, { timeout: TOPIC_VIEWPORT_AUTO_READ_MS + 1500 })
+      .toBe(expectedSameRevisionAttempts + 1);
+    await expect
+      .poll(
+        () =>
+          queryClient.getQueryData<WorkspaceTopicReadSnapshot>(
+            workspaceTopicReadQueryKey(serverId, workspaceId, agentId),
+          )?.summary?.unreadEntryIds,
+      )
+      .toEqual([]);
+  },
+);

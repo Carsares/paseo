@@ -1594,6 +1594,15 @@ function ChatAgentContent({
     streamViewRef.current?.scrollToBottom("message-sent");
   }, [agentId]);
 
+  const handleMessageSubmitStart = useCallback(
+    () => streamViewRef.current?.beginMessageSubmit(),
+    [],
+  );
+
+  const handleComposerUserActivity = useCallback(() => {
+    streamViewRef.current?.notifyComposerUserEngagement();
+  }, []);
+
   const retryAgentLoad = useCallback(() => {
     setMissingAgentState({ kind: "idle" });
     if (!agentId || !viewedTimelineSync) return;
@@ -1740,6 +1749,8 @@ function ChatAgentContent({
         streamViewRef={streamViewRef}
         handleComposerHeightChange={handleComposerHeightChange}
         handleMessageSent={handleMessageSent}
+        handleMessageSubmitStart={handleMessageSubmitStart}
+        handleComposerUserActivity={handleComposerUserActivity}
         timelineSync={isPaneVisible && viewState.tag === "ready" ? viewState.sync : null}
         showHistorySyncOverlay={showHistorySyncOverlay}
         showHistorySyncError={showHistorySyncError}
@@ -1928,6 +1939,8 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   streamViewRef,
   handleComposerHeightChange,
   handleMessageSent,
+  handleMessageSubmitStart,
+  handleComposerUserActivity,
   timelineSync,
   showHistorySyncOverlay,
   showHistorySyncError,
@@ -1957,6 +1970,8 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   streamViewRef: React.RefObject<AgentStreamViewHandle | null>;
   handleComposerHeightChange: (height: number) => void;
   handleMessageSent: () => void;
+  handleMessageSubmitStart: () => (() => void) | undefined;
+  handleComposerUserActivity: () => void;
   timelineSync: AgentScreenReadySyncState | null;
   showHistorySyncOverlay: boolean;
   showHistorySyncError: boolean;
@@ -2145,6 +2160,8 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
         onAttentionPromptSend={onAttentionPromptSend}
         onComposerHeightChange={handleComposerHeightChange}
         onMessageSent={handleMessageSent}
+        onMessageSubmitStart={handleMessageSubmitStart}
+        onComposerUserActivity={handleComposerUserActivity}
         onErrorToast={toastApi.error}
         onUnarchived={handleAgentUnarchived}
       />
@@ -3174,6 +3191,8 @@ const AgentComposerSection = memo(function AgentComposerSection({
   onAttentionPromptSend,
   onComposerHeightChange,
   onMessageSent,
+  onMessageSubmitStart,
+  onComposerUserActivity,
   onErrorToast,
   onUnarchived,
 }: {
@@ -3193,6 +3212,8 @@ const AgentComposerSection = memo(function AgentComposerSection({
   onAttentionPromptSend: () => void;
   onComposerHeightChange: (height: number) => void;
   onMessageSent: () => void;
+  onMessageSubmitStart: () => (() => void) | undefined;
+  onComposerUserActivity: () => void;
   onErrorToast?: (message: string) => void;
   onUnarchived?: (result: ArchivedAgentUnarchiveResult) => void;
 }) {
@@ -3224,6 +3245,8 @@ const AgentComposerSection = memo(function AgentComposerSection({
       onAttentionPromptSend={onAttentionPromptSend}
       onComposerHeightChange={onComposerHeightChange}
       onMessageSent={onMessageSent}
+      onMessageSubmitStart={onMessageSubmitStart}
+      onComposerUserActivity={onComposerUserActivity}
       onErrorToast={onErrorToast}
     />
   );
@@ -3244,6 +3267,8 @@ function ActiveAgentComposer({
   onAttentionPromptSend,
   onComposerHeightChange,
   onMessageSent,
+  onMessageSubmitStart,
+  onComposerUserActivity,
   onErrorToast,
 }: {
   agentId: string;
@@ -3260,6 +3285,8 @@ function ActiveAgentComposer({
   onAttentionPromptSend: () => void;
   onComposerHeightChange: (height: number) => void;
   onMessageSent: () => void;
+  onMessageSubmitStart: () => (() => void) | undefined;
+  onComposerUserActivity: () => void;
   onErrorToast?: (message: string) => void;
 }) {
   const isCompactFormFactor = useIsCompactFormFactor();
@@ -3396,6 +3423,7 @@ function ActiveAgentComposer({
     agentInputDraft,
     onErrorToast,
     onMessageSent,
+    onMessageSubmitStart,
   });
   const mainControlRoute = useMainControlRouteScope(
     serverId,
@@ -3444,6 +3472,8 @@ function ActiveAgentComposer({
         onAttentionPromptSend={onAttentionPromptSend}
         onComposerHeightChange={onComposerHeightChange}
         onMessageSent={onMessageSent}
+        onMessageSubmitStart={onMessageSubmitStart}
+        onComposerUserActivity={onComposerUserActivity}
         onSubmitMessage={activeReplyTopic ? handleSubmitTopicReply : undefined}
         supportsBurstSubmission={supportsBurstSubmission}
         resolveBurstTopicDelivery={resolveBurstTopicDelivery}
@@ -4271,6 +4301,7 @@ function useActiveTopicComposer({
   agentInputDraft,
   onErrorToast,
   onMessageSent,
+  onMessageSubmitStart,
 }: {
   serverId: string;
   workspaceId: string;
@@ -4281,6 +4312,7 @@ function useActiveTopicComposer({
   agentInputDraft: AgentInputDraft;
   onErrorToast?: (message: string) => void;
   onMessageSent: () => void;
+  onMessageSubmitStart: () => (() => void) | undefined;
 }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -4406,6 +4438,7 @@ function useActiveTopicComposer({
 
   const sendQueuedTopicReply = useCallback(
     async (topicReply: QueuedTopicReply, payload: MessagePayload) => {
+      const onSubmitted = onMessageSubmitStart();
       const result = await deliverQueuedTopicReply({
         queryClient,
         serverId,
@@ -4417,9 +4450,18 @@ function useActiveTopicComposer({
         supportsForgeAttachments,
       });
       if (result === "recovered") return result;
+      onSubmitted?.();
       onMessageSent();
     },
-    [agentId, onMessageSent, queryClient, serverId, supportsForgeAttachments, supportsTopicThreads],
+    [
+      agentId,
+      onMessageSent,
+      onMessageSubmitStart,
+      queryClient,
+      serverId,
+      supportsForgeAttachments,
+      supportsTopicThreads,
+    ],
   );
 
   const handleSubmitTopicReply = useCallback(

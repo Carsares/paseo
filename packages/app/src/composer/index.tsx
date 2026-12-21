@@ -1333,6 +1333,9 @@ interface ComposerProps {
   commandDraft?: DraftCommandTarget;
   /** Called when a message is about to be sent (any path: keyboard, dictation, queued). */
   onMessageSent?: () => void;
+  /** The returned callback belongs to this submission and runs only on success. */
+  onMessageSubmitStart?: () => (() => void) | undefined;
+  onComposerUserActivity?: () => void;
   onComposerHeightChange?: (height: number) => void;
   onAttentionInputFocus?: () => void;
   onAttentionPromptSend?: () => void;
@@ -2161,6 +2164,8 @@ function ComposerContentImpl({
   onFocusInput,
   commandDraft,
   onMessageSent,
+  onMessageSubmitStart,
+  onComposerUserActivity,
   onComposerHeightChange,
   onAttentionInputFocus,
   onAttentionPromptSend,
@@ -2797,6 +2802,7 @@ function ComposerContentImpl({
       reportResolutionScope?: SubagentReportResolutionScope | null,
       onReportReplyDispatched?: (intent: PendingReportReplyIntent) => void,
     ) => {
+      const onSubmitted = onMessageSubmitStart?.();
       if (!clientMessageId) onMessageSent?.();
       if (useOverride && onSubmitMessage) {
         await onSubmitMessage(
@@ -2856,6 +2862,7 @@ function ComposerContentImpl({
         });
         if (!delivery) onAttentionPromptSend?.();
       }
+      onSubmitted?.();
       if (clientMessageId) onMessageSent?.();
     },
     [
@@ -2865,6 +2872,7 @@ function ComposerContentImpl({
       cwd,
       onAttentionPromptSend,
       onMessageSent,
+      onMessageSubmitStart,
       onSubmitMessage,
       queryClient,
       serverId,
@@ -3020,6 +3028,7 @@ function ComposerContentImpl({
         mainAgentId: agentId,
         explicitScope: reportReply.reportResolutionScope,
       });
+      const onSubmitted = onMessageSubmitStart?.();
       const result = queueComposerMessage({
         agentId,
         text: normalizedMessage,
@@ -3036,6 +3045,7 @@ function ComposerContentImpl({
       resetSuppression();
       clearSentAttachments(normalizedAttachments);
       if (topicReply) topicQueue?.onQueued(topicReply.clientMessageId);
+      onSubmitted?.();
       return true;
     },
     [
@@ -3043,6 +3053,7 @@ function ComposerContentImpl({
       cwd,
       draftOwner,
       getSubmitBlockReason,
+      onMessageSubmitStart,
       serverId,
       topicQueue,
       workspaceId,
@@ -3644,6 +3655,7 @@ function ComposerContentImpl({
         deliver: async (clientMessageId) => {
           if (!canWrite()) throw new Error(t("topicWorkbench.control.targetChanged"));
           if (delivery.submit) {
+            const onSubmitted = onMessageSubmitStart?.();
             await delivery.submit(
               {
                 text: payload.text,
@@ -3655,6 +3667,7 @@ function ComposerContentImpl({
               payload.count > 1,
               canWrite,
             );
+            onSubmitted?.();
             onMessageSent?.();
           } else {
             const session = useSessionStore.getState().sessions[serverId];
@@ -3669,6 +3682,7 @@ function ComposerContentImpl({
               (sendBehavior === "queue" && (recipientActive || recipientQueue.length))
             ) {
               if (!session) throw new Error(t("workspace.terminal.hostDisconnected"));
+              const onSubmitted = onMessageSubmitStart?.();
               const { queued } = queueComposerMessage({
                 agentId: recipientId,
                 text: payload.text,
@@ -3680,6 +3694,7 @@ function ComposerContentImpl({
               if (!queued) throw new Error(t("composer.errors.failedToSend"));
               if (!recipientActive)
                 getHostRuntimeStore().drainQueuedAgentMessage(serverId, recipientId);
+              onSubmitted?.();
               return;
             }
             await submitMessage(
@@ -3702,6 +3717,7 @@ function ComposerContentImpl({
       cwd,
       draftOwner,
       onMessageSent,
+      onMessageSubmitStart,
       queryClient,
       queueWriter,
       routeSegments,
@@ -5352,6 +5368,7 @@ function ComposerContentImpl({
                   onKeyPress={handleCommandKeyPress}
                   onSelectionChange={handleSelectionChange}
                   onFocusChange={handleFocusChange}
+                  onUserInputActivity={onComposerUserActivity}
                   onHeightChange={onComposerHeightChange}
                   inputWrapperStyle={inputWrapperStyle}
                   attachmentSlot={isFullscreen ? undefined : attachmentTray}

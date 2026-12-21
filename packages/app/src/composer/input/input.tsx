@@ -227,6 +227,8 @@ export interface MessageInputProps {
   /** Reports selection updates from user input and programmatic replacements. */
   onSelectionChange?: (selection: { start: number; end: number }) => void;
   onFocusChange?: (focused: boolean) => void;
+  /** Reports direct interactions with the editor, excluding programmatic focus and edits. */
+  onUserInputActivity?: () => void;
   onHeightChange?: (height: number) => void;
   /** Extra styles merged onto the input wrapper (e.g. elevated background). */
   inputWrapperStyle?: import("react-native").ViewStyle;
@@ -569,13 +571,14 @@ function getTextInputNativeElement(current: ComposerTextInputHandle | null): HTM
 
 function useAutoFocusOnWebEffect(
   textInputRef: React.MutableRefObject<ComposerTextInputHandle | null>,
+  focusEditor: () => void,
   autoFocus: boolean,
   autoFocusKey: string | undefined,
 ): void {
   useEffect(() => {
     if (!isWeb || !autoFocus) return;
     return focusWithRetries({
-      focus: () => textInputRef.current?.focus(),
+      focus: focusEditor,
       isFocused: () => {
         const element = getTextInputNativeElement(textInputRef.current);
         const active = typeof document !== "undefined" ? document.activeElement : null;
@@ -583,21 +586,22 @@ function useAutoFocusOnWebEffect(
       },
       deferInitialAttempt: true,
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoFocus, autoFocusKey]);
+  }, [autoFocus, autoFocusKey, focusEditor, textInputRef]);
 }
 
 function MessageInputAutoFocus({
   enabled,
   autoFocusKey,
+  focusEditor,
   textInputRef,
 }: {
   enabled: boolean;
   autoFocusKey: string | undefined;
+  focusEditor: () => void;
   textInputRef: React.MutableRefObject<ComposerTextInputHandle | null>;
 }) {
   const { isPaneFocused } = useComposerKeyboardScope();
-  useAutoFocusOnWebEffect(textInputRef, enabled && isPaneFocused, autoFocusKey);
+  useAutoFocusOnWebEffect(textInputRef, focusEditor, enabled && isPaneFocused, autoFocusKey);
   return null;
 }
 
@@ -682,6 +686,7 @@ interface ComposerTextSurfaceProps {
   accessibilityLabel: string;
   onChangeText: (text: string) => void;
   onFocus: () => void;
+  onUserInputActivity: (() => void) | undefined;
   onBlur: () => void;
   editable: boolean;
   scrollEnabled: boolean;
@@ -775,6 +780,8 @@ function ComposerTextSurface(props: ComposerTextSurfaceProps): React.ReactElemen
         onChangeText={handleTextChange}
         placeholder={props.placeholder}
         accessibilityLabel={props.accessibilityLabel}
+        onPointerDown={isWeb && props.editable ? props.onUserInputActivity : undefined}
+        onTouchStart={isNative && props.editable ? props.onUserInputActivity : undefined}
         onFocus={props.onFocus}
         onBlur={props.onBlur}
         style={textInputStyle}
@@ -1258,6 +1265,7 @@ interface ResolvedMessageInputProps {
   onKeyPressCallback: ((event: ComposerKeyPressEvent) => boolean) | undefined;
   onSelectionChangeCallback: ((selection: { start: number; end: number }) => void) | undefined;
   onFocusChange: ((focused: boolean) => void) | undefined;
+  onUserInputActivity: (() => void) | undefined;
   onHeightChange: ((height: number) => void) | undefined;
   inputWrapperStyle: import("react-native").ViewStyle | undefined;
   attachmentSlot: React.ReactNode;
@@ -1313,6 +1321,7 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     onKeyPressCallback: props.onKeyPress,
     onSelectionChangeCallback: props.onSelectionChange,
     onFocusChange: props.onFocusChange,
+    onUserInputActivity: props.onUserInputActivity,
     onHeightChange: props.onHeightChange,
     inputWrapperStyle: props.inputWrapperStyle,
     attachmentSlot: props.attachmentSlot,
@@ -1407,6 +1416,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       onKeyPressCallback,
       onSelectionChangeCallback,
       onFocusChange,
+      onUserInputActivity,
       onHeightChange,
       inputWrapperStyle,
       attachmentSlot,
@@ -1443,6 +1453,22 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     const rootRef = useRef<View | null>(null);
     const inputWrapperRef = useRef<View | null>(null);
     const textInputRef = useRef<ComposerTextInputHandle | null>(null);
+    const programmaticFocusRef = useRef(false);
+    const focusEditor = useCallback(() => {
+      const editor = textInputRef.current;
+      if (!editor) return;
+      if (isWeb || !editor.isFocused()) programmaticFocusRef.current = true;
+      editor.focus();
+      // Web dispatches focus synchronously. Native delivers it after the view command.
+      if (isWeb) programmaticFocusRef.current = false;
+    }, []);
+    const resetEditor = useCallback(() => {
+      const editor = textInputRef.current;
+      if (!editor) return;
+      // The native editor replaces its inner input and restores focus on reset.
+      if (isNative && editor.isFocused()) programmaticFocusRef.current = true;
+      editor.reset();
+    }, []);
     const isInputFocusedRef = useRef(false);
     const focusIntentRef = useRef(false);
     const valueRef = useRef(value);
@@ -1479,9 +1505,9 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         // A quick return before that frame would otherwise keep touch focus.
         textInputRef.current?.blur();
       } else if (isPaneFocused && focusIntentRef.current && finePointer) {
-        textInputRef.current?.focus();
+        focusEditor();
       }
-    }, [isPaneFocused]);
+    }, [focusEditor, isPaneFocused]);
     // The compact and desktop screens mount the editor in different trees, so a
     // viewport that crosses the breakpoint remounts it. The draft owner brings the
     // text back; the session brings the caret and focus intent back. On web the
@@ -1499,7 +1525,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         textInputRef.current?.setSelection(selection);
         if (retained.focused && hasFinePointer()) {
           focusIntentRef.current = true;
-          if (paneFocusedRef.current) textInputRef.current?.focus();
+          if (paneFocusedRef.current) focusEditor();
         }
       }
       return () => {
@@ -1512,7 +1538,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
           focused: isInputFocusedRef.current || focusIntentRef.current,
         });
       };
-    }, [editingSession]);
+    }, [editingSession, focusEditor]);
     const getLiveText = useCallback(() => valueRef.current, []);
     const composerHeight = useComposerHeight({
       getText: getLiveText,
@@ -1545,7 +1571,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         updateLiveTextPresence(nextText);
         selectionRef.current = selection ?? { start: nextText.length, end: nextText.length };
         if (nextText === "") {
-          textInputRef.current?.reset();
+          resetEditor();
         } else {
           textInputRef.current?.replaceText(nextText, selectionRef.current);
         }
@@ -1556,6 +1582,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       [
         onChangeText,
         onSelectionChangeCallback,
+        resetEditor,
         updateComposerHeightForText,
         updateLiveTextPresence,
       ],
@@ -1566,15 +1593,13 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         editingSession.attachEditor({
           getText: () => textInputRef.current?.getText() ?? valueRef.current,
           replaceText,
-          focus: () => textInputRef.current?.focus(),
+          focus: focusEditor,
         }),
-      [editingSession, replaceText],
+      [editingSession, focusEditor, replaceText],
     );
 
     useImperativeHandle(ref, () => ({
-      focus: () => {
-        textInputRef.current?.focus();
-      },
+      focus: focusEditor,
       isFocused: () => textInputRef.current?.isFocused() ?? false,
       blur: () => {
         textInputRef.current?.blur();
@@ -1591,7 +1616,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       },
       runKeyboardAction: (action) =>
         runMessageInputKeyboardAction(action, {
-          focusInput: () => textInputRef.current?.focus(),
+          focusInput: focusEditor,
           isDictationRecording: isDictationActive,
           markTranscriptForSend: () => {
             sendAfterTranscriptRef.current = true;
@@ -1628,7 +1653,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         textReplacement.kind === "hydrated" ? retainedSelectionRef.current : null;
       retainedSelectionRef.current = null;
       if (textReplacement.text === "") {
-        textInputRef.current?.reset();
+        resetEditor();
       } else if (retainedSelection) {
         const selection = resolveRetainedSelection(retainedSelection, textReplacement.text.length);
         selectionRef.current = selection;
@@ -1636,7 +1661,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       } else {
         textInputRef.current?.replaceText(textReplacement.text);
       }
-    }, [textReplacement, updateComposerHeightForText, updateLiveTextPresence]);
+    }, [resetEditor, textReplacement, updateComposerHeightForText, updateLiveTextPresence]);
 
     useEffect(() => {
       return () => {
@@ -1995,9 +2020,16 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         handleQueueMessage,
       });
       if (hasFinePointer()) {
-        textInputRef.current?.focus();
+        focusEditor();
       }
-    }, [defaultSendBehavior, isAgentRunning, onQueue, handleQueueMessage, handleSendMessage]);
+    }, [
+      defaultSendBehavior,
+      focusEditor,
+      isAgentRunning,
+      onQueue,
+      handleQueueMessage,
+      handleSendMessage,
+    ]);
 
     const handleAlternateSendAction = useCallback(() => {
       runAlternateSendAction({
@@ -2044,6 +2076,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     const handleDesktopKeyPress = useCallback(
       (event: WebTextInputKeyPressEvent) => {
         if (!shouldHandleWebKeyPress) return;
+        onUserInputActivity?.();
         const input = getComposerInputSnapshot(
           textInputRef.current,
           valueRef.current,
@@ -2072,6 +2105,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       },
       [
         shouldHandleWebKeyPress,
+        onUserInputActivity,
         onKeyPressCallback,
         onRecallQueued,
         readOnly,
@@ -2161,17 +2195,21 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         updateComposerHeightForText?.(valueRef.current, nextValue);
         valueRef.current = nextValue;
         updateLiveTextPresence(nextValue);
+        onUserInputActivity?.();
         onChangeText(nextValue);
       },
-      [onChangeText, updateComposerHeightForText, updateLiveTextPresence],
+      [onChangeText, onUserInputActivity, updateComposerHeightForText, updateLiveTextPresence],
     );
 
     const handleInputFocus = useCallback(() => {
+      const programmatic = programmaticFocusRef.current;
+      programmaticFocusRef.current = false;
+      if (!programmatic) onUserInputActivity?.();
       focusIntentRef.current = true;
       isInputFocusedRef.current = true;
       setIsInputFocused(true);
       onFocusChange?.(true);
-    }, [onFocusChange]);
+    }, [onFocusChange, onUserInputActivity]);
 
     const handleInputBlur = useCallback(() => {
       // A blur in the active pane is a dismissal; only hiding the pane preserves intent.
@@ -2366,12 +2404,13 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
             placeholder={placeholder ?? t("composer.placeholders.fallback")}
             accessibilityLabel={t(mode.accessibilityLabelKey)}
             onChangeText={handleInputChange}
+            onUserInputActivity={onUserInputActivity}
             onFocus={handleInputFocus}
             onBlur={handleInputBlur}
             editable={!isDictating && !isRealtimeVoiceForCurrentAgent && !disabled}
             scrollEnabled={isComposerScrollEnabled}
             autoFocus={false}
-            onKeyPress={shouldHandleWebKeyPress ? handleDesktopKeyPress : undefined}
+            onKeyPress={shouldHandleWebKeyPress ? handleDesktopKeyPress : onUserInputActivity}
             onSelectionChange={handleSelectionChange}
             onPasteImages={onPasteImages}
             onPasteError={handlePasteError}
@@ -2396,6 +2435,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         t,
         mode.accessibilityLabelKey,
         handleInputChange,
+        onUserInputActivity,
         handleInputFocus,
         handleInputBlur,
         isDictating,
@@ -2592,6 +2632,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         <MessageInputAutoFocus
           enabled={autoFocus}
           autoFocusKey={autoFocusKey}
+          focusEditor={focusEditor}
           textInputRef={textInputRef}
         />
         <ComposerInputPresentation

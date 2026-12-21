@@ -8040,3 +8040,482 @@ it("keeps legacy reportStatus subagent reports visible in a no-topic Main Contro
     useSubagentReportsStore.getState().resetAll();
   }
 });
+
+it.each([
+  "composer interactions",
+  "scroll to bottom",
+  "message jump",
+  "window blur",
+  "pane switch",
+  "burst then queue",
+] as const)(
+  "binds unread conclusions to the active editor and submission during %s",
+  { timeout: 15000 },
+  async (scenario) => {
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    vi.spyOn(client, "isConnected", "get").mockReturnValue(true);
+    const readEpoch = "entry-engagement-epoch";
+    const baseMs = Date.parse("2026-04-20T00:01:00.000Z");
+
+    const fillerItems: StreamItem[] = [];
+    for (let i = 0; i < 14; i += 1) {
+      const seqBase = i * 2 + 1;
+      fillerItems.push(
+        {
+          kind: "user_message",
+          id: `eng-u-${seqBase}`,
+          messageId: `eng-u-${seqBase}`,
+          text: `Engagement prompt ${i + 1}\nLine 2\nLine 3\nLine 4`,
+          timestamp: new Date(baseMs + seqBase * 1000),
+          timelineCursor: { epoch: readEpoch, seq: seqBase },
+        },
+        {
+          kind: "assistant_message",
+          id: `eng-a-${seqBase + 1}`,
+          messageId: `eng-a-${seqBase + 1}`,
+          text: `Engagement answer ${i + 1}\nParagraph 2 for tall scroll height\nParagraph 3`,
+          timestamp: new Date(baseMs + (seqBase + 1) * 1000),
+          timelineCursor: { epoch: readEpoch, seq: seqBase + 1 },
+        },
+      );
+    }
+
+    const topOffscreenEntry = {
+      entryId: "main-output:message:eng-a-2",
+      messageId: "eng-a-2",
+      kind: "finding" as const,
+      preview: "Top off-screen finding",
+      timestampMs: baseMs + 2000,
+      seq: 2,
+      topicKey: "msg:eng-u-1",
+    };
+    const bottomInitialEntry = {
+      entryId: "main-output:message:eng-a-28",
+      messageId: "eng-a-28",
+      kind: "finding" as const,
+      preview: "Bottom visible finding 1",
+      timestampMs: baseMs + 28000,
+      seq: 28,
+      topicKey: "msg:eng-u-27",
+    };
+    const preSendEntry = {
+      entryId: "main-output:message:eng-a-30",
+      messageId: "eng-a-30",
+      kind: "finding" as const,
+      preview: "Bottom visible finding before send",
+      timestampMs: baseMs + 30000,
+      seq: 30,
+      topicKey: "msg:eng-u-29",
+    };
+    const postSendEntry = {
+      entryId: "main-output:message:eng-a-32",
+      messageId: "eng-a-32",
+      kind: "finding" as const,
+      preview: "Follow-up reply finding after send",
+      timestampMs: baseMs + 32000,
+      seq: 32,
+      topicKey: "msg:eng-u-31",
+    };
+
+    let currentEntries = [topOffscreenEntry, bottomInitialEntry];
+    let currentUnreadIds = [topOffscreenEntry.entryId, bottomInitialEntry.entryId];
+    let currentRevision = 1;
+    const buildSnapshot = () => ({
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+      revision: currentRevision,
+      watermarkEpoch: readEpoch,
+      watermarkSeq: 0,
+      watermarkTimestampMs: 0,
+      topics: [],
+      summary: {
+        epoch: readEpoch,
+        entries: currentEntries,
+        unreadEntryIds: currentUnreadIds,
+      },
+    });
+
+    vi.spyOn(client, "getWorkspaceTopicReadState").mockImplementation(async () => ({
+      requestId: `read-state-${currentRevision}`,
+      snapshot: buildSnapshot(),
+      error: null,
+    }));
+    vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+      requestId: "entries-eng",
+      workspaceId: pane.workspaceId,
+      entries: [],
+      error: null,
+    });
+    const markEntry = vi
+      .spyOn(client, "markWorkspaceTopicReadEntry")
+      .mockImplementation(async (req) => {
+        currentUnreadIds = currentUnreadIds.filter((id) => id !== req.entryId);
+        currentRevision += 1;
+        return {
+          requestId: `mark-entry-${currentRevision}`,
+          snapshot: buildSnapshot(),
+          applied: true,
+          error: null,
+        };
+      });
+    const markAll = vi.spyOn(client, "markAllWorkspaceTopicsRead");
+    const send = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+
+    try {
+      mockConversationHost(client);
+      store.initializeSession(serverId, client);
+      store.updateSessionServerInfo(serverId, {
+        serverId,
+        hostname: null,
+        version: null,
+        features: {
+          workspaceTopicReadEntries: true,
+          workspaceTopicReadState: true,
+          workspaceTopicThreads: true,
+        },
+      });
+      publishAgent(true, undefined, false, pane.workspaceId, "idle");
+      seedConversationWorkspace();
+      store.applyAgentTimelineResponseState(serverId, agentId, {
+        items: fillerItems,
+        head: [],
+        range: { epoch: readEpoch, startSeq: 1, endSeq: 28 },
+        older: "none",
+        newer: false,
+        synchronized: true,
+        acknowledgedClientMessageIds: [],
+      });
+
+      appQueryClient.clear();
+      appQueryClient.setQueryData(APP_SETTINGS_QUERY_KEY, {
+        ...DEFAULT_APP_SETTINGS,
+        burstDraftEnabled: scenario === "burst then queue",
+      });
+      appQueryClient.setQueryData(
+        workspaceTopicReadQueryKey(serverId, pane.workspaceId, agentId),
+        buildSnapshot(),
+      );
+
+      const jumpStore = createTopicMessageJumpStore();
+      function EngagementWorkspaceContent() {
+        const [focused, setFocused] = React.useState(scenario !== "composer interactions");
+        const switchPane = useCallback(() => setFocused((current) => !current), []);
+        const focus = useMemo(
+          () =>
+            createPaneFocusContextValue({
+              isWorkspaceFocused: true,
+              isPaneFocused: focused,
+            }),
+          [focused],
+        );
+        return (
+          <WorkspaceAutopilotProvider
+            serverId={serverId}
+            workspaceId={pane.workspaceId}
+            mainAgentId={agentId}
+            enabled={false}
+          >
+            <TopicConversationNavigation>
+              <button type="button" onClick={switchPane}>
+                {focused ? "Focus sibling pane" : "Focus split pane"}
+              </button>
+              <ConversationPane paneFocusValue={focus}>
+                <TestAgentConversationPanel />
+              </ConversationPane>
+            </TopicConversationNavigation>
+          </WorkspaceAutopilotProvider>
+        );
+      }
+      await act(async () => {
+        root.render(
+          <div style={STAY_READ_VIEWPORT_STYLE}>
+            <QueryClientProvider client={appQueryClient}>
+              <ConversationShell>
+                <TopicMessageJumpProvider store={jumpStore}>
+                  <EngagementWorkspaceContent />
+                </TopicMessageJumpProvider>
+              </ConversationShell>
+            </QueryClientProvider>
+          </div>,
+        );
+      });
+
+      await expect.element(page.getByText("Engagement answer 14")).toBeVisible();
+      const input = page.getByRole("textbox", { name: "Message agent..." });
+      await expect.element(input).toBeVisible();
+
+      const scroller = page.getByTestId("agent-chat-scroll").element();
+      async function jumpToHistory() {
+        jumpStore.requestJump({
+          serverId,
+          agentId,
+          destination: "timeline",
+          itemId: null,
+          messageId: topOffscreenEntry.messageId,
+          epoch: readEpoch,
+          seq: topOffscreenEntry.seq,
+        });
+        await expect.poll(() => jumpStore.getIntent()).toBeNull();
+        await expect
+          .poll(() => {
+            const row = scroller
+              .querySelector('[data-history-row-id="eng-a-2"]')
+              ?.getBoundingClientRect();
+            const viewport = scroller.getBoundingClientRect();
+            return row && row.bottom > viewport.top && row.top < viewport.bottom;
+          })
+          .toBe(true);
+      }
+      if (scenario === "burst then queue") {
+        await input.fill("First part");
+        await userEvent.keyboard("{Enter}");
+        await input.fill("Second part");
+        await jumpToHistory();
+        await page.getByRole("button", { name: "Send 2 parts", exact: true }).click();
+        await expect.poll(() => send.mock.calls.length).toBe(1);
+        await expect
+          .poll(() => markEntry.mock.calls.map(([req]) => req.entryId), { timeout: 500 })
+          .toEqual([topOffscreenEntry.entryId]);
+        await expect
+          .poll(() => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop)
+          .toBeLessThan(2);
+        await act(async () => {
+          publishAgent(true, undefined, false, pane.workspaceId, "running");
+          appQueryClient.setQueryData(APP_SETTINGS_QUERY_KEY, {
+            ...DEFAULT_APP_SETTINGS,
+            burstDraftEnabled: false,
+            sendBehavior: "queue",
+          });
+        });
+        await input.fill("Queue at bottom");
+        await page.getByRole("button", { name: "Queue message", exact: true }).click();
+        await expect
+          .poll(() => markEntry.mock.calls.map(([req]) => req.entryId), { timeout: 500 })
+          .toEqual([topOffscreenEntry.entryId, bottomInitialEntry.entryId]);
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(markAll).not.toHaveBeenCalled();
+        return;
+      }
+
+      if (scenario !== "composer interactions") {
+        const response =
+          Promise.withResolvers<Awaited<ReturnType<DaemonClient["sendAgentMessage"]>>>();
+        send.mockReturnValueOnce(response.promise);
+        await userEvent.type(input, "Delayed submission");
+        if (scenario === "scroll to bottom") await jumpToHistory();
+        await userEvent.click(page.getByRole("button", { name: "Send message", exact: true }));
+        await expect.poll(() => send.mock.calls.length).toBe(1);
+        if (scenario === "message jump") {
+          await jumpToHistory();
+        } else {
+          await expect
+            .poll(() => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop)
+            .toBeLessThan(2);
+        }
+        if (scenario === "pane switch") {
+          await page.getByRole("button", { name: "Focus sibling pane" }).click();
+          await page.getByRole("button", { name: "Focus split pane" }).click();
+          await expect.poll(() => document.activeElement === input.element()).toBe(true);
+        }
+        if (scenario === "window blur") {
+          hasFocusSpy.mockReturnValue(false);
+          window.dispatchEvent(new Event("blur"));
+          hasFocusSpy.mockReturnValue(true);
+          window.dispatchEvent(new Event("focus"));
+        }
+        await act(async () => {
+          response.resolve({});
+          await response.promise;
+        });
+        await new Promise((resolve) =>
+          setTimeout(
+            resolve,
+            scenario === "scroll to bottom" ? 150 : TOPIC_VIEWPORT_AUTO_READ_MS + 200,
+          ),
+        );
+        expect(markEntry).not.toHaveBeenCalled();
+        expect(markAll).not.toHaveBeenCalled();
+        return;
+      }
+
+      expect(document.activeElement).not.toBe(input.element());
+      await userEvent.click(page.getByRole("button", { name: "Focus split pane" }));
+      await vi.waitFor(() => {
+        expect(document.activeElement).toBe(input.element());
+      });
+      await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 300));
+      expect(markEntry).not.toHaveBeenCalled();
+
+      await userEvent.click(page.getByTestId("message-input-attach-button"));
+      await userEvent.keyboard("{Escape}");
+      await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 200));
+      expect(markEntry).not.toHaveBeenCalled();
+
+      // Refocusing the window alone must leave viewing disarmed.
+      hasFocusSpy.mockReturnValue(false);
+      await act(async () => {
+        window.dispatchEvent(new Event("blur"));
+      });
+      hasFocusSpy.mockReturnValue(true);
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 300));
+      expect(markEntry).not.toHaveBeenCalled();
+
+      // A direct click in the editor is sufficient even before typing.
+      await userEvent.click(input);
+
+      await vi.waitFor(
+        () => {
+          expect(markEntry.mock.calls.map(([req]) => req.entryId)).toEqual([
+            bottomInitialEntry.entryId,
+          ]);
+        },
+        { timeout: TOPIC_VIEWPORT_AUTO_READ_MS + 1500 },
+      );
+      expect(currentUnreadIds).toEqual([topOffscreenEntry.entryId]);
+
+      await userEvent.type(input, "Checking status");
+      // 4. Add a new bottom unread entry, blur/refocus to disarm, then submit a follow-up immediately:
+      //    must immediately mark ONLY the visible bottom entry read (not off-screen top, never mark_all).
+      const itemsWithPreSend: StreamItem[] = [
+        ...fillerItems,
+        {
+          kind: "user_message",
+          id: "eng-u-29",
+          messageId: "eng-u-29",
+          text: "Prompt before send",
+          timestamp: new Date(baseMs + 29000),
+          timelineCursor: { epoch: readEpoch, seq: 29 },
+        },
+        {
+          kind: "assistant_message",
+          id: "eng-a-30",
+          messageId: "eng-a-30",
+          text: "Bottom visible finding before send",
+          timestamp: new Date(baseMs + 30000),
+          timelineCursor: { epoch: readEpoch, seq: 30 },
+        },
+      ];
+      currentEntries = [...currentEntries, preSendEntry];
+      currentUnreadIds = [topOffscreenEntry.entryId, preSendEntry.entryId];
+      currentRevision += 1;
+      await act(async () => {
+        store.applyAgentTimelineResponseState(serverId, agentId, {
+          items: itemsWithPreSend,
+          head: [],
+          range: { epoch: readEpoch, startSeq: 1, endSeq: 30 },
+          older: "none",
+          newer: false,
+          synchronized: true,
+          acknowledgedClientMessageIds: [],
+        });
+        appQueryClient.setQueryData(
+          workspaceTopicReadQueryKey(serverId, pane.workspaceId, agentId),
+          buildSnapshot(),
+        );
+      });
+      await expect.element(page.getByText("Bottom visible finding before send")).toBeVisible();
+
+      // Disarm via blur -> focus, then click send when RPC fails first: failed submit MUST NOT
+      // immediately mark read; subsequent successful submit immediately marks ONLY the visible entry.
+      hasFocusSpy.mockReturnValue(false);
+      await act(async () => {
+        window.dispatchEvent(new Event("blur"));
+      });
+      hasFocusSpy.mockReturnValue(true);
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      const callsBeforeSend = markEntry.mock.calls.length;
+      send.mockRejectedValueOnce(new Error("transient send failure"));
+      const sendButton = page.getByRole("button", { name: "Send message", exact: true });
+      await userEvent.click(sendButton);
+      await vi.waitFor(() => {
+        expect(send).toHaveBeenCalledTimes(1);
+      });
+      expect(markEntry.mock.calls.slice(callsBeforeSend)).toEqual([]);
+
+      // Re-disarm via blur -> focus, then retry send successfully -> marks visible entry immediately (< 500ms).
+      hasFocusSpy.mockReturnValue(false);
+      await act(async () => {
+        window.dispatchEvent(new Event("blur"));
+      });
+      hasFocusSpy.mockReturnValue(true);
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await userEvent.click(sendButton);
+
+      await vi.waitFor(
+        () => {
+          expect(send).toHaveBeenCalledTimes(2);
+          expect(markEntry.mock.calls.slice(callsBeforeSend).map(([req]) => req.entryId)).toEqual([
+            preSendEntry.entryId,
+          ]);
+        },
+        { timeout: 500 },
+      );
+      expect(markAll).not.toHaveBeenCalled();
+      expect(currentUnreadIds).toEqual([topOffscreenEntry.entryId]);
+
+      // 5. While remaining focused at bottom in follow-output mode after sending (no extra scroll/click),
+      //    the next incoming reply lands at bottom and auto-marks read after 700ms while off-screen stays unread.
+      currentEntries = [...currentEntries, postSendEntry];
+      currentUnreadIds = [topOffscreenEntry.entryId, postSendEntry.entryId];
+      currentRevision += 1;
+      await act(async () => {
+        store.applyAgentTimelineResponseState(serverId, agentId, {
+          items: [
+            ...itemsWithPreSend,
+            {
+              kind: "user_message",
+              id: "eng-u-31",
+              messageId: "eng-u-31",
+              text: "Checking status",
+              timestamp: new Date(baseMs + 31000),
+              timelineCursor: { epoch: readEpoch, seq: 31 },
+            },
+            {
+              kind: "assistant_message",
+              id: "eng-a-32",
+              messageId: "eng-a-32",
+              text: "Follow-up reply finding after send",
+              timestamp: new Date(baseMs + 32000),
+              timelineCursor: { epoch: readEpoch, seq: 32 },
+            },
+          ],
+          head: [],
+          range: { epoch: readEpoch, startSeq: 1, endSeq: 32 },
+          older: "none",
+          newer: false,
+          synchronized: true,
+          acknowledgedClientMessageIds: [],
+        });
+        appQueryClient.setQueryData(
+          workspaceTopicReadQueryKey(serverId, pane.workspaceId, agentId),
+          buildSnapshot(),
+        );
+      });
+      await expect.element(page.getByText("Follow-up reply finding after send")).toBeVisible();
+      await vi.waitFor(
+        () => {
+          expect(markEntry.mock.calls.map(([req]) => req.entryId)).toContain(postSendEntry.entryId);
+        },
+        { timeout: TOPIC_VIEWPORT_AUTO_READ_MS + 1500 },
+      );
+      expect(markEntry.mock.calls.map(([req]) => req.entryId)).not.toContain(
+        topOffscreenEntry.entryId,
+      );
+      expect(currentUnreadIds).toEqual([topOffscreenEntry.entryId]);
+      expect(markAll).not.toHaveBeenCalled();
+    } finally {
+      hasFocusSpy.mockRestore();
+      window.dispatchEvent(new Event("focus"));
+      appQueryClient.clear();
+    }
+  },
+);
