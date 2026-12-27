@@ -340,11 +340,13 @@ function RunArchiveAlert({ run }: { run: ScheduleWorkbenchRun }): ReactElement |
 
 function RunResultBody({
   variant = "default",
+  isRunRunning = false,
   result,
   onLoadMore,
   onReload,
 }: {
   variant?: "default" | "timeline";
+  isRunRunning?: boolean;
   result: UseScheduleWorkbenchRunResultState;
   onLoadMore: () => void;
   onReload: () => void;
@@ -425,7 +427,7 @@ function RunResultBody({
       </View>
     );
   }
-  if (result.state === "running") {
+  if (result.state === "running" || (isTimeline && isRunRunning)) {
     return (
       <View style={styles.emptyBox} testID={`${idPrefix}-running`}>
         <Text style={styles.emptyTitle}>{t("scheduleWorkbench.result.runningTitle")}</Text>
@@ -730,6 +732,7 @@ function ReuseSessionRunResultSections({
         </View>
         <RunResultBody
           variant="timeline"
+          isRunRunning={isRunRunning}
           result={timelineResult}
           onLoadMore={onLoadMoreTimeline}
           onReload={onReloadTimeline}
@@ -1542,11 +1545,15 @@ const styles = StyleSheet.create((theme) => ({
   splitRow: {
     flex: 1,
     minHeight: 0,
+    maxHeight: "100%",
+    overflow: "hidden",
     flexDirection: "row",
   },
   runsColWide: {
     width: RUNS_RAIL_WIDTH,
     minHeight: 0,
+    maxHeight: "100%",
+    overflow: "hidden",
     borderRightWidth: theme.borderWidth[1],
     borderRightColor: theme.colors.border,
     backgroundColor: theme.colors.surface0,
@@ -1559,6 +1566,7 @@ const styles = StyleSheet.create((theme) => ({
     flexGrow: 0,
     flexShrink: 0,
     minHeight: 0,
+    maxHeight: "100%",
     borderRightWidth: 0,
     overflow: "hidden",
     pointerEvents: "none",
@@ -1567,6 +1575,7 @@ const styles = StyleSheet.create((theme) => ({
   runsColInnerWide: {
     flex: 1,
     minHeight: 0,
+    height: "100%",
     width: RUNS_RAIL_WIDTH,
   },
   runsColInnerStacked: {

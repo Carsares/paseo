@@ -68,18 +68,20 @@ vi.mock("@/plugins/sidebar-items", () => ({
   PluginSidebarItem: () => null,
 }));
 
-vi.mock("@/runtime/host-runtime", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/runtime/host-runtime")>();
-  return {
-    ...actual,
-    useHosts: () => mocks.hosts,
-    getHostRuntimeStore: () => ({
-      getClient: () => null,
-      getSnapshot: () => null,
-      subscribeAll: () => () => {},
-    }),
-  };
-});
+vi.mock("@/runtime/host-runtime", () => ({
+  useHosts: () => mocks.hosts,
+  isHostRuntimeConnected: () => true,
+  isHostRuntimeDirectoryLoading: () => false,
+  useHostRuntimeClient: () => null,
+  useHostRuntimeSnapshot: () => null,
+  useHostRuntimeIsConnected: () => true,
+  useHostRuntimeConnectionStatus: () => "online",
+  getHostRuntimeStore: () => ({
+    getClient: () => null,
+    getSnapshot: () => null,
+    subscribeAll: () => () => {},
+  }),
+}));
 
 vi.mock("@/sidebar-nav/use-sidebar-nav-items", () => ({
   useSidebarNavItems: () => ({ items: mocks.navItems }),
@@ -90,8 +92,11 @@ vi.mock("@/hooks/use-shortcut-keys", () => ({
 }));
 
 vi.mock("@/runtime/host-features", () => ({
+  hostSupportsFeature: () => true,
+  selectHostFeature: () => () => true,
   useHostFeature: () => true,
   useHostFeatureMap: () => mocks.featureMap,
+  useHostFeatureAvailabilityMap: () => new Map(),
 }));
 
 function createRun(

@@ -11,7 +11,7 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { ToastProvider } from "@/contexts/toast-context";
 import { ScheduleRunReader } from "@/components/schedules/schedule-run-reader";
 import { useScheduleWorkbenchPlans } from "@/hooks/use-schedule-workbench";
@@ -289,6 +289,7 @@ interface MockHostClient {
   scheduleWorkbenchListRuns: ReturnType<typeof vi.fn>;
   scheduleWorkbenchGetRunResult: ReturnType<typeof vi.fn>;
   scheduleWorkbenchStartRun: ReturnType<typeof vi.fn>;
+  scheduleWorkbenchCancelRun: ReturnType<typeof vi.fn>;
   markScheduleWorkbenchRunRead: ReturnType<typeof vi.fn>;
   scheduleWorkbenchUpdatePlan: ReturnType<typeof vi.fn>;
   scheduleList: ReturnType<typeof vi.fn>;
@@ -415,6 +416,11 @@ function createMockClient(input: {
       }),
     ),
     scheduleWorkbenchStartRun: vi.fn(async () => ({ requestId: "req-start", runId: "run-new" })),
+    scheduleWorkbenchCancelRun: vi.fn(async ({ runId }: { scheduleId: string; runId: string }) => ({
+      requestId: "req-cancel",
+      runId,
+      stopped: true,
+    })),
     markScheduleWorkbenchRunRead: vi.fn(
       async ({ scheduleId, runId }: { scheduleId: string; runId: string }) => {
         for (const plan of plans) {
@@ -3226,33 +3232,30 @@ describe("SchedulesScreen workbench browser regression", () => {
 
     const plansScroller = await waitForSelector('[data-testid="schedule-plan-list-scroll"]');
     const runsScroller = await waitForSelector('[data-testid="schedule-runs-list-scroll"]');
-    // The component harness does not mount the app shell that constrains the vertical viewport.
-    plansScroller.style.maxHeight = "300px";
-    runsScroller.style.maxHeight = "300px";
-    expect(plansScroller).toBeTruthy();
-    expect(runsScroller).toBeTruthy();
-    if (plansScroller) {
-      plansScroller.scrollTop = 140;
-      plansScroller.dispatchEvent(new Event("scroll"));
-    }
-    if (runsScroller) {
-      runsScroller.scrollTop = 160;
-      runsScroller.dispatchEvent(new Event("scroll"));
-    }
+    expect(plansScroller.scrollHeight).toBeGreaterThan(plansScroller.clientHeight);
+    expect(runsScroller.scrollHeight).toBeGreaterThan(runsScroller.clientHeight);
+    plansScroller.scrollTop = 140;
+    plansScroller.dispatchEvent(new Event("scroll"));
+    runsScroller.scrollTop = 160;
+    runsScroller.dispatchEvent(new Event("scroll"));
 
-    // 1. Collapse plans rail: plans rail hides, runs rail stays open.
+    // 1. Collapse plans rail via keyboard Enter: plans rail hides, runs rail stays open.
     expect(plansToggle.tabIndex).toBe(0);
+    plansToggle.focus();
+    expect(document.activeElement).toBe(plansToggle);
     await act(async () => {
-      plansToggle.click();
+      await userEvent.keyboard("{Enter}");
     });
     expect(plansToggle.getAttribute("aria-expanded")).toBe("false");
     expect(runsToggle.getAttribute("aria-expanded")).toBe("true");
 
-    // 2. Collapse runs rail independently: reader expands while plans rail remains collapsed.
+    // 2. Collapse runs rail independently via keyboard Space: reader expands while plans rail remains collapsed.
     runsToggle = await waitForSelector('[data-testid="schedule-action-toggle-runs"]');
     expect(runsToggle.tabIndex).toBe(0);
+    runsToggle.focus();
+    expect(document.activeElement).toBe(runsToggle);
     await act(async () => {
-      runsToggle.click();
+      await userEvent.keyboard(" ");
     });
     expect(runsToggle.getAttribute("aria-expanded")).toBe("false");
     expect(plansToggle.getAttribute("aria-expanded")).toBe("false");
@@ -3418,12 +3421,21 @@ describe("SchedulesScreen workbench browser regression", () => {
       view: "timeline",
     });
 
-    // 2. Live polling updates process text without flashing loading state.
+    // 2. Live polling updates process text without flashing loading state, and Stop run calls scheduleWorkbenchCancelRun.
     timelineText = "Prompt: Check cluster\n\nStep 1: scanning nodes\n\nStep 2: all healthy";
     await waitForText("Step 2: all healthy", 4500);
+    const stopButton = await waitForSelector('[data-testid="schedule-action-stop-run"]');
+    expect(stopButton.getAttribute("aria-disabled")).not.toBe("true");
+    await act(async () => {
+      stopButton.click();
+    });
+    expect(client.scheduleWorkbenchCancelRun).toHaveBeenCalledWith({
+      scheduleId: "sched-reuse",
+      runId: "run-reuse-1",
+    });
 
-    // 3. Switching host offline surfaces offline banner while keeping already-loaded process text;
-    // switching to another reuse run while offline shows error without leaking run-reuse-1's text.
+    // 3. Switching host offline surfaces offline banner while keeping already-loaded process text
+    // and disables Stop run; switching to another reuse run while offline hides Stop run and avoids leaking text.
     // Keep the workbench mounted during the transition with an online peer.
     const peerClient = createMockClient({ plans: [makePlan({ id: "sched-peer", name: "Peer" })] });
     await act(async () => {
@@ -3434,6 +3446,8 @@ describe("SchedulesScreen workbench browser regression", () => {
     });
     await waitForSelector('[data-testid="schedule-result-offline"]');
     expect(container.textContent).toContain("Step 2: all healthy");
+    const offlineStopButton = await waitForSelector('[data-testid="schedule-action-stop-run"]');
+    expect(offlineStopButton.getAttribute("aria-disabled")).toBe("true");
 
     const reuse2Row = await waitForSelector(
       `[data-testid="schedule-run-row-${scheduleRunCompositeKey("host-a", "sched-reuse", "run-reuse-2")}"]`,
@@ -3442,6 +3456,7 @@ describe("SchedulesScreen workbench browser regression", () => {
       reuse2Row.click();
     });
     await waitForSelector('[data-testid="schedule-timeline-error"]');
+    expect(container.querySelector('[data-testid="schedule-action-stop-run"]')).toBeNull();
     expect(container.textContent).not.toContain("Step 2: all healthy");
   });
 

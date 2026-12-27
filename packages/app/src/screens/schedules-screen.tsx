@@ -3186,7 +3186,9 @@ const styles = StyleSheet.create((theme) => ({
   wideRoot: {
     flex: 1,
     minHeight: 0,
+    maxHeight: "100%",
     flexDirection: "row",
+    overflow: "hidden",
     backgroundColor: theme.colors.surface0,
   },
   leftRail: {
@@ -3195,6 +3197,8 @@ const styles = StyleSheet.create((theme) => ({
     maxWidth: 300,
     flexShrink: 1,
     minHeight: 0,
+    maxHeight: "100%",
+    overflow: "hidden",
     backgroundColor: theme.colors.surfaceSidebar,
     borderRightWidth: theme.borderWidth[1],
     borderRightColor: theme.colors.border,
@@ -3207,6 +3211,7 @@ const styles = StyleSheet.create((theme) => ({
     flexGrow: 0,
     flexShrink: 0,
     minHeight: 0,
+    maxHeight: "100%",
     borderRightWidth: 0,
     overflow: "hidden",
     pointerEvents: "none",
@@ -3215,23 +3220,29 @@ const styles = StyleSheet.create((theme) => ({
   leftRailInner: {
     flex: 1,
     minHeight: 0,
+    height: "100%",
     width: "100%",
   },
   leftRailInnerCollapsed: {
     flex: 1,
     minHeight: 0,
+    height: "100%",
     width: PLANS_RAIL_WIDTH,
   },
   centerAndRight: {
     flex: 1,
     minWidth: 0,
     minHeight: 0,
+    maxHeight: "100%",
+    overflow: "hidden",
     flexDirection: "row",
   },
   centerPane: {
     flex: 1,
     minWidth: 0,
     minHeight: 0,
+    maxHeight: "100%",
+    overflow: "hidden",
     backgroundColor: theme.colors.surface0,
   },
   rightConfigPane: {
